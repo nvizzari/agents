@@ -1,24 +1,28 @@
 """Turn-taking knobs and the named presets built from them.
 
-A preset is addressed by eagerness: how much false cut-off risk buys latency. Any knob
-can then be overridden:
+A preset is addressed by eagerness: how much false cut-off risk buys latency. Its
+thresholds are scores, so they belong to one scorer: a learned weights file carries the
+presets calibrated for it (`PresetTable`, read by `scorer.load_weights`), and the
+`min(p2, p3)` fallback has its own table here. Any knob can then be overridden:
 
     profile = preset("balanced", {"max_silence": 2.5})
 
 There is no noise setting. A `noisy` variant was calibrated on noise-mixed replays and
-did no better than the next stricter eagerness (see the plan's step 4 results), so in
-noise, step down one eagerness level.
+did no better than the next stricter eagerness, so in noise, step down one eagerness
+level.
 
-This module has no I/O.
+Nothing here is a stable API: the knobs follow the state machine and change with it.
+The stable contract is the eagerness level.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Any, Literal, TypedDict, get_args
 
 Eagerness = Literal["responsive", "balanced", "prudent"]
 ScorerKind = Literal["learned", "fallback"]
@@ -142,72 +146,128 @@ class TurnOverrides(TypedDict, total=False):
     weights: str | Path | None
 
 
+# Knobs a preset table sets. `weights` names the file the table comes from and
+# `delay_in_frames` is the delay that file was trained at, so neither is a free choice.
+_PRESET_KNOBS = frozenset(f.name for f in dataclasses.fields(TurnProfile)) - {
+    "weights",
+    "delay_in_frames",
+}
+
+
 @dataclass(frozen=True)
-class _Table:
-    eagerness: dict[Eagerness, TurnOverrides]
-    shared: TurnOverrides
+class PresetTable:
+    """The calibrated knobs of every eagerness level, for one scorer.
+
+    Thresholds are scores of that scorer and are meaningless for another one: a table
+    travels with the weights it was calibrated for.
+    """
+
+    knobs: Mapping[str, Mapping[str, Any]]
+    """Eagerness level -> every knob of `TurnProfile` but `weights` and
+    `delay_in_frames`."""
+    delay_in_frames: int
+    """Model delay the table was calibrated at."""
+
+    def __post_init__(self) -> None:
+        levels = set(get_args(Eagerness))
+        if set(self.knobs) != levels:
+            raise ValueError(
+                f"presets must define exactly {sorted(levels)}, got {sorted(self.knobs)}"
+            )
+        for level, knobs in self.knobs.items():
+            if set(knobs) != _PRESET_KNOBS:
+                missing = sorted(_PRESET_KNOBS - set(knobs))
+                unknown = sorted(set(knobs) - _PRESET_KNOBS)
+                raise ValueError(f"preset {level!r}: missing knobs {missing}, unknown {unknown}")
+            self.profile(level, weights=None)  # type: ignore[arg-type]  # range and order checks
+
+    def profile(
+        self,
+        eagerness: Eagerness,
+        overrides: TurnOverrides | None = None,
+        *,
+        weights: str | Path | None,
+    ) -> TurnProfile:
+        """Build the profile of `eagerness`, with `overrides` applied on top.
+
+        Args:
+            eagerness: The level to build.
+            overrides: Knobs set on top of the preset.
+            weights: Name or path of the weights this table belongs to; None for the
+                fallback's table.
+
+        Raises:
+            ValueError: An unknown level or knob, or a combination of knobs that breaks
+                the ordering or ranges documented on `TurnProfile`.
+        """
+        if eagerness not in self.knobs:
+            raise ValueError(f"unknown eagerness {eagerness!r}, expected one of {list(self.knobs)}")
+        knobs: dict[str, Any] = {
+            **self.knobs[eagerness],
+            "delay_in_frames": self.delay_in_frames,
+            "weights": weights,
+        }
+        if overrides:
+            unknown = set(overrides) - set(knobs)
+            if unknown:
+                raise ValueError(f"unknown turn knobs: {sorted(unknown)}")
+            knobs.update(overrides)
+        try:
+            return TurnProfile(**knobs)
+        except TypeError as e:  # a knob of the wrong type, from a hand-written file
+            raise ValueError(f"malformed turn knobs: {e}") from e
+
+    @classmethod
+    def from_dict(cls, data: Any, *, delay_in_frames: int) -> PresetTable:
+        """Read the `presets` object of a weights file.
+
+        Raises:
+            ValueError: Not an object of objects, a missing or unknown level or knob, or
+                knob values `TurnProfile` rejects.
+        """
+        if not isinstance(data, dict) or not all(isinstance(v, dict) for v in data.values()):
+            raise ValueError("presets must map each eagerness level to its knobs")
+        return cls(knobs={k: dict(v) for k, v in data.items()}, delay_in_frames=delay_in_frames)
+
+    def to_dict(self) -> dict[str, dict[str, Any]]:
+        """The `presets` object of a weights file."""
+        return {level: dict(knobs) for level, knobs in self.knobs.items()}
 
 
-# Calibrated by `tools/eot/simulate.py tune --joint` on recorded production streams of
-# the 13 non-English eot-bench languages (server model 933b5345@150), so English numbers
-# are held out. Each eagerness has the lowest mean decision latency whose false cut-offs
-# (commits inside hold spans of 0.2 to 5 s, plus commits inside annotated speech, per
-# hold span) stay within its budget: 10%, 5%, 2%. The preflight knobs (`eager_threshold`,
-# `confirm_timeout`, and the commit threshold after a flush) were tuned on live
-# recordings in which the flushes were really sent (`collect.py --mode machine`). Results
-# and commands: STT_EXPERIMENTAL_PLAN.md, "Results: simulator and presets (step 4)".
-# Thresholds are tied to the scorer and the server model: re-calibrate when either
-# changes, never copy them across.
-_LEARNED = _Table(
-    eagerness={
-        "responsive": {
-            "pause_threshold": 0.3,
-            "resume_threshold": 0.2,
-            "min_silence": 0.0,
-            "max_silence": 1.92,
-            "commit_threshold": 0.86,
-            "preflight": True,
-            "eager_threshold": 0.75,
-            "confirm_timeout": 0.64,
-            "max_eager_per_turn": 3,
-        },
-        "balanced": {
-            "pause_threshold": 0.3,
-            "resume_threshold": 0.1,
-            "min_silence": 0.24,
-            "max_silence": 3.68,
-            "commit_threshold": 0.94,
-            "preflight": True,
-            "eager_threshold": 0.75,
-            "confirm_timeout": 3.0,
-            "max_eager_per_turn": 2,
-        },
-        "prudent": {
-            "pause_threshold": 0.2,
-            "resume_threshold": 0.15,
-            "min_silence": 0.0,
-            "max_silence": 3.36,
-            "commit_threshold": 0.98,
-            "preflight": True,
-            "eager_threshold": 0.9,
-            "confirm_timeout": 2.0,
-            "max_eager_per_turn": 1,
-        },
-    },
-    shared={
+def _table(
+    shared: dict[str, Any], levels: dict[str, dict[str, Any]], *, delay_in_frames: int
+) -> PresetTable:
+    return PresetTable(
+        knobs={level: {**shared, **knobs} for level, knobs in levels.items()},
+        delay_in_frames=delay_in_frames,
+    )
+
+
+# The `min(p2, p3)` fallback, calibrated like the learned presets (which live in their
+# weights file, written by `tools/eot/train.py set-presets`) with preflight off. It
+# runs when the weights are missing or were trained for another server model or delay.
+# Preflight stays off: there is no post-flush model for this score, and a flush raises
+# every later step.
+FALLBACK_PRESETS = _table(
+    {
         "confirm_steps": 1,
-        "delay_in_frames": 10,
         "start_threshold": None,
-        "warmup_steps": 0,
-        "weights": "default",
+        # The model needs about a second of audio before its probabilities mean anything:
+        # at the start of a connection they read as "silent" whatever the audio holds, and
+        # `min(p2, p3)` would pause or commit on them. The first 12 steps (0.96 s) of each
+        # connection are therefore not scored. The learned scorer needs none (its presets
+        # use 0): it was trained on these first steps too.
+        "warmup_steps": 12,
+        # With preflight off the machine never enters EAGER, so `eager_threshold` below
+        # changes nothing. It is still set, equal to `commit_threshold`, because a profile
+        # needs a value that keeps the order `pause <= eager <= commit`, and so that a
+        # user who overrides `preflight=True` gets a preflight at the commit score, not
+        # at an untested lower one.
+        "preflight": False,
+        "confirm_timeout": 1.0,
+        "max_eager_per_turn": 0,
     },
-)
-
-# The `min(p2, p3)` fallback, calibrated the same way with preflight off. It runs when
-# the weights are missing or were trained for another server model. Preflight stays off:
-# there is no post-flush model for this score, and a flush raises every later step.
-_FALLBACK = _Table(
-    eagerness={
+    {
         "responsive": {
             "pause_threshold": 0.2,
             "resume_threshold": 0.08,
@@ -233,28 +293,8 @@ _FALLBACK = _Table(
             "eager_threshold": 0.8,
         },
     },
-    shared={
-        "confirm_steps": 1,
-        "delay_in_frames": 10,
-        "start_threshold": None,
-        # The model needs about a second of audio before its probabilities mean anything:
-        # at the start of a connection they read as "silent" whatever the audio holds, and
-        # `min(p2, p3)` would pause or commit on them. The first 12 steps (0.96 s) of each
-        # connection are therefore not scored. The learned scorer needs none (its presets
-        # use 0): it was trained on these first steps too.
-        "warmup_steps": 12,
-        "weights": None,
-        # With preflight off the machine never enters EAGER, so `eager_threshold` above
-        # changes nothing. It is still set, equal to `commit_threshold`, because a profile
-        # needs a value that keeps the order `pause <= eager <= commit`, and so that a
-        # user who overrides `preflight=True` gets a preflight at the commit score, not
-        # at an untested lower one.
-        "preflight": False,
-        "confirm_timeout": 1.0,
-        "max_eager_per_turn": 0,
-    },
+    delay_in_frames=10,
 )
-_TABLES: dict[ScorerKind, _Table] = {"learned": _LEARNED, "fallback": _FALLBACK}
 
 
 def preset(
@@ -265,32 +305,29 @@ def preset(
 ) -> TurnProfile:
     """Build the profile for a named preset, with `overrides` applied on top.
 
+    For the learned scorer the thresholds come from the weights file (`overrides
+    ["weights"]`, or the bundled default), which this reads.
+
     Args:
         eagerness: False cut-off budget: "responsive" (10%), "balanced" (5%) or
             "prudent" (2%).
         overrides: Knobs set on top of the preset.
-        scorer: The scorer the thresholds are for. The stream builds both profiles and
-            uses the one matching the scorer it could load, so a missing weights file or
-            a server model change also switches to the fallback's thresholds.
+        scorer: The scorer the thresholds are for.
 
     Raises:
-        ValueError: An unknown preset name, or a combination of knobs that breaks the
-            ordering or ranges documented on `TurnProfile`.
+        OSError: The weights file cannot be read.
+        ValueError: An unknown preset name or scorer kind, an unusable weights file, or
+            a combination of knobs that breaks the ordering or ranges documented on
+            `TurnProfile`.
     """
-    if scorer not in _TABLES:
-        raise ValueError(f"unknown scorer kind {scorer!r}, expected one of {list(_TABLES)}")
-    table = _TABLES[scorer]
-    if eagerness not in table.eagerness:
-        raise ValueError(
-            f"unknown eagerness {eagerness!r}, expected one of {list(table.eagerness)}"
-        )
-    knobs: dict[str, object] = {
-        **table.shared,
-        **table.eagerness[eagerness],
-    }
-    if overrides:
-        unknown = set(overrides) - {f.name for f in dataclasses.fields(TurnProfile)}
-        if unknown:
-            raise ValueError(f"unknown turn knobs: {sorted(unknown)}")
-        knobs.update(overrides)
-    return TurnProfile(**knobs)  # type: ignore[arg-type]
+    if scorer == "fallback":
+        return FALLBACK_PRESETS.profile(eagerness, overrides, weights=None)
+    if scorer != "learned":
+        raise ValueError(f"unknown scorer kind {scorer!r}, expected 'learned' or 'fallback'")
+    # imported here: `scorer` reads this module's tables
+    from .scorer import DEFAULT_WEIGHTS, load_weights
+
+    weights = (overrides or {}).get("weights", DEFAULT_WEIGHTS)
+    if weights is None:
+        raise ValueError("the learned presets belong to a weights file: `weights` is None")
+    return load_weights(weights).presets.profile(eagerness, overrides, weights=weights)

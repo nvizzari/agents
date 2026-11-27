@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Iterable
+from dataclasses import replace as dataclass_replace
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ from livekit.plugins.gradium.experimental.scorer import (
     LearnedScorer,
     Scorer,
     load_scorer,
+    load_weights,
 )
 from livekit.plugins.gradium.experimental.signals import Step, Word
 
@@ -115,6 +117,17 @@ BAD_WEIGHTS: dict[str, Callable[[Path], tuple[str | Path, str | None]]] = {
     "not json": lambda tmp: (_text_file(tmp, "{nope"), None),
     "wrong format version": lambda tmp: (_write(tmp, lambda d: d.update(format=999)), None),
     "missing training delay": lambda tmp: (_write(tmp, lambda d: d.pop("delay_in_frames")), None),
+    "unknown feature set": lambda tmp: (_write(tmp, lambda d: d.update(feature_set=999)), None),
+    "missing presets": lambda tmp: (_write(tmp, lambda d: d.pop("presets")), None),
+    "preset level missing": lambda tmp: (_write(tmp, lambda d: d["presets"].pop("prudent")), None),
+    "preset knob unknown": lambda tmp: (
+        _write(tmp, lambda d: d["presets"]["balanced"].update(no_such_knob=1)),
+        None,
+    ),
+    "preset thresholds out of order": lambda tmp: (
+        _write(tmp, lambda d: d["presets"]["balanced"].update(eager_threshold=0.99)),
+        None,
+    ),
     "missing weight set": lambda tmp: (_write(tmp, lambda d: d["sets"].pop("post_flush")), None),
     "unknown feature": lambda tmp: (
         _write(tmp, lambda d: d["sets"]["passive"]["features"].append("pitch")),
@@ -136,6 +149,18 @@ def test_unusable_weights_fall_back_with_one_warning(
         scorer = load_scorer(weights, model=model)
     assert isinstance(scorer, FallbackScorer)
     assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+
+
+def test_presets_come_from_the_weights_file(tmp_path: Path) -> None:
+    # A weights file is a complete detector version: thresholds are scores of its own
+    # trees. Re-calibrated weights ship as a new file, and a file that is pinned keeps
+    # the thresholds it carries.
+    path = _write(tmp_path, lambda d: d["presets"]["balanced"].update(commit_threshold=0.97))
+    weights = load_weights(path)
+    assert weights.presets.profile("balanced", weights=path).commit_threshold == 0.97
+    assert weights.presets.profile("prudent", weights=path) == dataclass_replace(
+        load_weights("default").presets.profile("prudent", weights="default"), weights=path
+    )
 
 
 def test_no_weights_falls_back_silently(caplog: pytest.LogCaptureFixture) -> None:

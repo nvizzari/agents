@@ -212,6 +212,13 @@ decide in 678, 927 and 1,388 ms at similar cut-off rates: the fallback costs 40 
 model or a new language, follow the runbook in
 [`tools/eot/README.md`](tools/eot/README.md#re-computing-the-scorer-weights-runbook).
 
+A weights file is a complete detector version: the trees, the feature definitions they
+read, and the three presets calibrated for their scores. `weights="default"` follows the
+plugin: a release may ship re-trained weights and re-calibrated presets under that name.
+To keep today's behaviour across releases, copy the file and pass its path as `weights`.
+The file states its layout version, so a file written for this release keeps loading
+when the layout changes.
+
 ### Known limits
 
 - **No answer within 300 ms.** The inactivity probabilities carry almost no information
@@ -234,9 +241,7 @@ model or a new language, follow the runbook in
 Every number above comes from `tools/eot/` (see its README): recorded production streams
 of the eot-bench validation split replayed through the plugin's own state machine
 (`simulate.py`), live runs with the flushes really sent (`collect.py --mode machine`),
-and a real-time end-to-end check (`live_check.py`). The plan
-(`STT_EXPERIMENTAL_PLAN.md`, "Results: simulator and presets (step 4)") lists the
-commands and data behind each table.
+and a real-time end-to-end check (`live_check.py`).
 
 ### How it decides
 
@@ -280,6 +285,18 @@ it; a word only counts as a resume when it starts after the pause began.
 
 Pass any of these in `overrides` to change one knob of a preset; the same values apply
 whichever scorer runs. All times are seconds of audio.
+
+The stable interface is `eagerness`. The knobs follow the state machine and may change
+between releases. The threshold knobs are scores of one scorer, so an override tuned
+against one weights file means something else under another, or under the fallback.
+Name the weights you tuned against and the stream warns when another scorer runs:
+
+```python
+gradium.STTExperimental(
+    overrides={"commit_threshold": 0.9},
+    overrides_tuned_for="gradium-eot-xling-v1",  # the `name` in the weights file
+)
+```
 
 | Knob | Effect |
 |---|---|

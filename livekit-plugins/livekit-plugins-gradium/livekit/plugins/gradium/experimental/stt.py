@@ -64,8 +64,16 @@ from .machine import (
     StartOfSpeech,
     TurnMachine,
 )
-from .profiles import Eagerness, ScorerKind, TurnOverrides, TurnProfile, preset
-from .scorer import FallbackScorer, LearnedScorer, Scorer, load_scorer
+from .profiles import FALLBACK_PRESETS, Eagerness, TurnOverrides, TurnProfile
+from .scorer import (
+    DEFAULT_WEIGHTS,
+    FallbackScorer,
+    LearnedScorer,
+    Scorer,
+    Weights,
+    load_scorer,
+    load_weights,
+)
 
 SAMPLE_RATE = 24000
 # Samples per audio message: one 80 ms model step.
@@ -81,43 +89,72 @@ _STT_PATH = "/api/speech/asr"
 _DRAIN_TIMEOUT = 5.0
 
 
+# Knobs that are scores of one scorer: an override of these is tied to the weights it
+# was tuned against.
+_SCORE_KNOBS = frozenset(
+    {
+        "eager_threshold",
+        "commit_threshold",
+        "pause_threshold",
+        "resume_threshold",
+        "start_threshold",
+    }
+)
+
+
 @dataclass(frozen=True)
 class _Settings:
     """Everything a stream is configured with; rebuilt, never mutated, on update."""
 
     eagerness: Eagerness
     overrides: TurnOverrides
+    overrides_tuned_for: str | None
     language: str
     keywords: tuple[str, ...]
     keyword_boost: float | None
     temperature: float | None
     log_level: LogLevel | None
-    profiles: dict[ScorerKind, TurnProfile] = dataclasses.field(init=False)
-    """The preset resolved for each scorer, overrides applied to both."""
+    weights: str | Path | None = dataclasses.field(init=False)
+    """The weight set to load; None asks for the fallback scorer."""
+    profile: TurnProfile = dataclasses.field(init=False)
+    """The knobs for the requested scorer: the weights' own presets when the file loads,
+    the fallback's otherwise. Overrides are applied and validated."""
+    _fallback: TurnProfile = dataclasses.field(init=False)
 
     def __post_init__(self) -> None:
+        weights = self.overrides.get("weights", DEFAULT_WEIGHTS)
+        fallback = FALLBACK_PRESETS.profile(self.eagerness, self.overrides, weights=None)
+        loaded: Weights | None = None
+        if weights is not None:
+            try:
+                # read once per process and file version; the stream reports a bad file
+                loaded = load_weights(weights)
+            except (OSError, ValueError):
+                loaded = None
+        object.__setattr__(self, "weights", weights)
+        object.__setattr__(self, "_fallback", fallback)
         object.__setattr__(
-            self,
-            "profiles",
-            {
-                kind: preset(self.eagerness, self.overrides, scorer=kind)
-                for kind in ("learned", "fallback")
-            },
+            self, "profile", self._learned(loaded, weights) if loaded is not None else fallback
         )
 
-    @property
-    def weights(self) -> str | Path | None:
-        """The weight set to load; None asks for the fallback scorer."""
-        return self.profiles["learned"].weights
-
-    @property
-    def profile(self) -> TurnProfile:
-        """The profile used when the requested scorer loads."""
-        return self.profiles["learned" if self.weights is not None else "fallback"]
+    def _learned(self, weights: Weights, source: str | Path | None) -> TurnProfile:
+        return weights.presets.profile(self.eagerness, self.overrides, weights=source)
 
     def profile_for(self, scorer: Scorer) -> TurnProfile:
-        """The profile whose thresholds were calibrated for `scorer`."""
-        return self.profiles[_scorer_kind(scorer)]
+        """The profile whose thresholds were calibrated for `scorer`.
+
+        A learned scorer brings its presets with its weights, so the thresholds always
+        belong to the trees that produce the score.
+        """
+        if isinstance(scorer, LearnedScorer):
+            return self._learned(scorer.weights, self.weights)
+        return self._fallback
+
+    def mistuned_overrides(self, scorer: Scorer) -> list[str]:
+        """Score overrides tuned against another scorer than `scorer`, if declared."""
+        if self.overrides_tuned_for is None or self.overrides_tuned_for == scorer.name:
+            return []
+        return sorted(_SCORE_KNOBS & set(self.overrides))
 
     @property
     def delay_in_frames(self) -> int:
@@ -139,6 +176,7 @@ class _Settings:
         *,
         eagerness: NotGivenOr[Eagerness],
         overrides: NotGivenOr[TurnOverrides],
+        overrides_tuned_for: NotGivenOr[str | None],
         weights: NotGivenOr[str | Path | None],
         delay_in_frames: NotGivenOr[int],
         language: NotGivenOr[str],
@@ -155,16 +193,15 @@ class _Settings:
         return _Settings(
             eagerness=eagerness if is_given(eagerness) else self.eagerness,
             overrides=merged,
+            overrides_tuned_for=(
+                overrides_tuned_for if is_given(overrides_tuned_for) else self.overrides_tuned_for
+            ),
             language=language if is_given(language) else self.language,
             keywords=tuple(keywords or ()) if is_given(keywords) else self.keywords,
             keyword_boost=keyword_boost if is_given(keyword_boost) else self.keyword_boost,
             temperature=temperature if is_given(temperature) else self.temperature,
             log_level=log_level if is_given(log_level) else self.log_level,
         )
-
-
-def _scorer_kind(scorer: Scorer) -> ScorerKind:
-    return "learned" if isinstance(scorer, LearnedScorer) else "fallback"
 
 
 def _stt_url(gradium_api: str) -> str:
@@ -183,6 +220,7 @@ class STTExperimental(stt.STT):
         *,
         eagerness: Eagerness = "balanced",
         overrides: TurnOverrides | None = None,
+        overrides_tuned_for: str | None = None,
         weights: NotGivenOr[str | Path | None] = NOT_GIVEN,
         language: str = "en",
         keywords: list[str] | None = None,
@@ -206,9 +244,18 @@ class STTExperimental(stt.STT):
                 budget), "balanced" (5%) or "prudent" (2%). In background noise, pick
                 one level stricter than in quiet.
             overrides: Turn knobs to set on top of the preset; see `TurnProfile`. They
-                apply whichever scorer runs (learned, or the fallback).
+                apply whichever scorer runs (learned, or the fallback). The knobs follow
+                the state machine and may change between releases. The threshold knobs
+                are scores of one scorer: re-tune them when the weights change.
+            overrides_tuned_for: Name of the weights the threshold overrides were tuned
+                against (the `name` in the weights file, logged at debug level when a
+                stream starts). When another scorer runs, including the fallback, the
+                stream logs a warning naming the overrides that no longer mean the same.
             weights: Name or path of the scorer weight set; None forces the
-                `min(p2, p3)` fallback. Defaults to the preset's.
+                `min(p2, p3)` fallback. Defaults to the bundled set. A weights file is
+                a complete detector version: trees, feature definitions and the presets
+                calibrated for them, so pinning a file pins the behaviour. The file is
+                read here, once per process.
             language: Language hint, sent to the server as given; "any" transcribes
                 any language. The server rejects a hint it does not know, which fails
                 the stream.
@@ -245,6 +292,7 @@ class STTExperimental(stt.STT):
         self._settings = _Settings(
             eagerness=eagerness,
             overrides={},
+            overrides_tuned_for=overrides_tuned_for,
             language=language,
             keywords=(),
             keyword_boost=None,
@@ -253,6 +301,7 @@ class STTExperimental(stt.STT):
         ).updated(
             eagerness=NOT_GIVEN,
             overrides=overrides or {},
+            overrides_tuned_for=NOT_GIVEN,
             weights=weights,
             delay_in_frames=delay_in_frames,
             language=NOT_GIVEN,
@@ -274,7 +323,7 @@ class STTExperimental(stt.STT):
 
     @property
     def profile(self) -> TurnProfile:
-        """The turn knobs for the requested scorer.
+        """The turn knobs for the requested scorer. For debugging: not a stable API.
 
         A stream switches to the fallback scorer's profile when the weights cannot be
         used (missing file, or a different server model or delay); see `SpeechStream`.
@@ -321,6 +370,7 @@ class STTExperimental(stt.STT):
         *,
         eagerness: NotGivenOr[Eagerness] = NOT_GIVEN,
         overrides: NotGivenOr[TurnOverrides] = NOT_GIVEN,
+        overrides_tuned_for: NotGivenOr[str | None] = NOT_GIVEN,
         weights: NotGivenOr[str | Path | None] = NOT_GIVEN,
         delay_in_frames: NotGivenOr[int] = NOT_GIVEN,
         language: NotGivenOr[str] = NOT_GIVEN,
@@ -343,6 +393,7 @@ class STTExperimental(stt.STT):
         kwargs: dict[str, Any] = {
             "eagerness": eagerness,
             "overrides": overrides,
+            "overrides_tuned_for": overrides_tuned_for,
             "weights": weights,
             "delay_in_frames": delay_in_frames,
             "language": language,
@@ -405,7 +456,10 @@ class SpeechStream(stt.SpeechStream):
 
     @property
     def machine(self) -> TurnMachine:
-        """The turn state machine, for debugging: current state and last score."""
+        """The turn state machine, for debugging: current state and last score.
+
+        Not a stable API: states and knobs change with the detection logic.
+        """
         return self._machine
 
     def update_options(
@@ -413,6 +467,7 @@ class SpeechStream(stt.SpeechStream):
         *,
         eagerness: NotGivenOr[Eagerness] = NOT_GIVEN,
         overrides: NotGivenOr[TurnOverrides] = NOT_GIVEN,
+        overrides_tuned_for: NotGivenOr[str | None] = NOT_GIVEN,
         weights: NotGivenOr[str | Path | None] = NOT_GIVEN,
         delay_in_frames: NotGivenOr[int] = NOT_GIVEN,
         language: NotGivenOr[str] = NOT_GIVEN,
@@ -426,6 +481,7 @@ class SpeechStream(stt.SpeechStream):
             self._settings.updated(
                 eagerness=eagerness,
                 overrides=overrides,
+                overrides_tuned_for=overrides_tuned_for,
                 weights=weights,
                 delay_in_frames=delay_in_frames,
                 language=language,
@@ -479,6 +535,15 @@ class SpeechStream(stt.SpeechStream):
         self._machine.set_scorer(scorer)
         self._machine.profile = self._settings.profile_for(scorer)
         logger.debug("Gradium scorer %s for model %s", scorer.name, ready.model)
+        mistuned = self._settings.mistuned_overrides(scorer)
+        if mistuned:
+            logger.warning(
+                "Gradium turn overrides %s were tuned for %r but the scorer in use is %r: "
+                "their thresholds are scores of the other scorer, re-tune them",
+                mistuned,
+                self._settings.overrides_tuned_for,
+                scorer.name,
+            )
 
     # connection
 

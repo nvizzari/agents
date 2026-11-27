@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import logging
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -913,6 +914,49 @@ async def test_thresholds_follow_the_scorer_that_loaded(
     stream.update_options(eagerness="responsive")
     assert stream.machine.profile == preset("responsive", scorer=kind)
     await stream.aclose()
+
+
+async def test_stream_runs_the_presets_of_its_weights_file(tmp_path: Any) -> None:
+    # Pinning a weights file pins the behaviour: the stream takes its thresholds from
+    # the file whose trees produce the score, not from the plugin release.
+    from livekit.plugins.gradium.experimental.scorer import WEIGHTS_DIR, load_weights
+
+    data = json.loads((WEIGHTS_DIR / "default.json").read_text())
+    data["presets"]["balanced"]["commit_threshold"] = 0.97
+    path = tmp_path / "pinned.json"
+    path.write_text(json.dumps(data))
+    ws = FakeWebSocket([Server.ready(load_weights("default").model), *Server.word("ok", 0.0, 0.2)])
+    provider, stream, _ = make_stream(ws, pinned=False, weights=path)
+    assert provider.profile.commit_threshold == 0.97
+    async with stream:
+        await collect(stream, until=is_type(SpeechEventType.INTERIM_TRANSCRIPT))
+        assert stream.machine.profile.commit_threshold == 0.97
+
+
+@pytest.mark.parametrize(("tuned_for", "warns"), [("gradium-eot-xling-v1", False), ("other", True)])
+async def test_threshold_overrides_tuned_for_another_scorer_are_reported(
+    tuned_for: str, warns: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A threshold override is a score of the scorer it was tuned against. When the user
+    # says which one, and another scorer runs (new weights, or the fallback), the stream
+    # must say the override no longer means the same instead of applying it silently.
+    from livekit.plugins.gradium.experimental.scorer import load_weights
+
+    ws = FakeWebSocket([Server.ready(load_weights("default").model), *Server.word("ok", 0.0, 0.2)])
+    _, stream, _ = make_stream(
+        ws,
+        pinned=False,
+        overrides={"commit_threshold": 0.9, "max_silence": 4.0},
+        overrides_tuned_for=tuned_for,
+    )
+    with caplog.at_level(logging.WARNING, logger="livekit.plugins.gradium"):
+        async with stream:
+            await collect(stream, until=is_type(SpeechEventType.INTERIM_TRANSCRIPT))
+    reported = [r.getMessage() for r in caplog.records if "tuned for" in r.getMessage()]
+    assert len(reported) == (1 if warns else 0)
+    if warns:
+        # only the score knob: a duration means the same under any scorer
+        assert "commit_threshold" in reported[0] and "max_silence" not in reported[0]
 
 
 async def test_scorer_is_reselected_when_server_delay_changes_on_reconnect() -> None:

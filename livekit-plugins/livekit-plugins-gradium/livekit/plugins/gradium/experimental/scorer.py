@@ -13,12 +13,14 @@ import json
 import math
 import re
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Protocol
 
 from ..log import logger
+from .profiles import PresetTable
 from .signals import HORIZONS, Step, Word
 
 
@@ -80,7 +82,12 @@ class FallbackScorer:
 
 
 FORMAT_VERSION = 1
-"""Version of the weights file layout. Files of any other version are rejected."""
+"""Version of the weights file layout the tools write.
+
+Files are parsed by layout version, one parser per version (`_PARSERS`). A new layout
+adds a parser and keeps the existing ones, so files already deployed keep loading with
+the behaviour they shipped with.
+"""
 
 DEFAULT_WEIGHTS = "default"
 """Bundled weight set used when the caller does not choose one."""
@@ -123,6 +130,11 @@ class FeatureWindow:
     - `steps_since_flush`: steps since the last flush, 0 when none is in effect. A flush
       stops being in effect when a word starting after it arrives (the speaker resumed)
       or the turn ends.
+
+    This is feature set 1 (`_FEATURE_SETS`). Weights files in use were trained on these
+    definitions, so they are frozen: a feature that must compute differently goes in a new
+    feature set, with a new number, next to this one. Adding a feature under a new name is
+    safe, since a weights file names the features it reads.
 
     A count of pauses in the turn (gaps between word starts) and the turn's age were
     tried and dropped: trained on other languages, they cost 50 ms on English at the 5%
@@ -207,15 +219,15 @@ class _Forest:
     scikit-learn's `HistGradientBoostingClassifier` predicts on raw (unbinned) values.
     """
 
-    def __init__(self, spec: dict[str, Any]) -> None:
+    def __init__(self, spec: dict[str, Any], available: tuple[str, ...]) -> None:
         names = spec["features"]
         if not isinstance(names, list) or not names:
             raise ValueError("a weight set needs a non-empty feature list")
-        unknown = [n for n in names if n not in FEATURES]
+        unknown = [n for n in names if n not in available]
         if unknown:
             raise ValueError(f"unknown features {unknown}")
         self.features: tuple[str, ...] = tuple(names)
-        self.columns: tuple[int, ...] = tuple(FEATURES.index(n) for n in names)
+        self.columns: tuple[int, ...] = tuple(available.index(n) for n in names)
         self.baseline = _finite(spec["baseline"])
         self.trees = tuple(_parse_tree(t, len(names)) for t in spec["trees"])
         if not self.trees:
@@ -269,8 +281,26 @@ def _parse_tree(spec: dict[str, Any], n_features: int) -> _Tree:
 
 
 @dataclass(frozen=True)
+class _FeatureSet:
+    """One frozen definition of the features: their names and the code computing them."""
+
+    names: tuple[str, ...]
+    window: Callable[[], FeatureWindow]
+
+
+_FEATURE_SETS: dict[int, _FeatureSet] = {1: _FeatureSet(FEATURES, FeatureWindow)}
+
+FEATURE_SET = 1
+"""The feature set the training tools extract and stamp on the files they write."""
+
+
+@dataclass(frozen=True)
 class Weights:
-    """A validated weights file. Immutable, shared between scorers."""
+    """A validated weights file. Immutable, shared between scorers.
+
+    A file is a complete detector version: the trees, the feature definitions they read,
+    and the presets calibrated for their scores.
+    """
 
     name: str
     model: str
@@ -278,32 +308,78 @@ class Weights:
     delay_in_frames: int
     """Model delay the training streams were recorded at. The word-timing features
     depend on it, so the weights only apply to a server running the same delay."""
+    format: int
+    """Layout version the file was written in."""
+    feature_set: int
+    """Key of `_FEATURE_SETS`: the feature definitions the trees were trained on."""
+    presets: PresetTable
+    """The thresholds of each eagerness level, calibrated for these trees."""
     passive: _Forest
     """Steps with no flush in effect."""
     post_flush: _Forest
     """Steps after a flush, until the speaker resumes."""
     meta: dict[str, Any]
-    """Everything else in the file: training data description, hyper-parameters."""
+    """The file without its trees: training data description, hyper-parameters."""
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Weights:
+        """Validate a decoded weights file of any supported format.
+
+        Raises:
+            ValueError: An unsupported format or feature set, or malformed content.
+            KeyError, TypeError, AttributeError: Malformed content; `load_weights`
+                turns these into ValueError.
+        """
         if not isinstance(data, dict):
             raise ValueError("weights file must hold a JSON object")
         version = data.get("format")
-        if version != FORMAT_VERSION:
-            raise ValueError(f"unsupported weights format {version!r} (expected {FORMAT_VERSION})")
-        sets = data["sets"]
-        delay = data["delay_in_frames"]
-        if not isinstance(delay, int) or isinstance(delay, bool) or delay < 0:
-            raise ValueError(f"delay_in_frames must be a non-negative integer, got {delay!r}")
-        return cls(
-            name=str(data["name"]),
-            model=str(data["model"]),
-            delay_in_frames=delay,
-            passive=_Forest(sets["passive"]),
-            post_flush=_Forest(sets["post_flush"]),
-            meta={k: v for k, v in data.items() if k != "sets"},
+        parser = _PARSERS.get(version) if isinstance(version, int) else None
+        if parser is None:
+            raise ValueError(
+                f"unsupported weights format {version!r} (supported: {sorted(_PARSERS)})"
+            )
+        return parser(data)
+
+
+def _delay(data: dict[str, Any]) -> int:
+    delay = data["delay_in_frames"]
+    if not isinstance(delay, int) or isinstance(delay, bool) or delay < 0:
+        raise ValueError(f"delay_in_frames must be a non-negative integer, got {delay!r}")
+    return delay
+
+
+def _build(data: dict[str, Any], *, feature_set: int, presets: PresetTable) -> Weights:
+    """The part every format shares: identity and trees."""
+    if feature_set not in _FEATURE_SETS:
+        raise ValueError(
+            f"unsupported feature set {feature_set!r} (supported: {sorted(_FEATURE_SETS)})"
         )
+    names = _FEATURE_SETS[feature_set].names
+    sets = data["sets"]
+    return Weights(
+        name=str(data["name"]),
+        model=str(data["model"]),
+        delay_in_frames=presets.delay_in_frames,
+        format=int(data["format"]),
+        feature_set=feature_set,
+        presets=presets,
+        passive=_Forest(sets["passive"], names),
+        post_flush=_Forest(sets["post_flush"], names),
+        meta={k: v for k, v in data.items() if k != "sets"},
+    )
+
+
+def _parse_v1(data: dict[str, Any]) -> Weights:
+    feature_set = data["feature_set"]
+    if not isinstance(feature_set, int) or isinstance(feature_set, bool):
+        raise ValueError(f"feature_set must be an integer, got {feature_set!r}")
+    presets = PresetTable.from_dict(data["presets"], delay_in_frames=_delay(data))
+    return _build(data, feature_set=feature_set, presets=presets)
+
+
+# One parser per file layout. A new layout adds an entry; existing ones stay, so files
+# already deployed keep loading and keep their behaviour.
+_PARSERS: dict[int, Callable[[dict[str, Any]], Weights]] = {1: _parse_v1}
 
 
 class LearnedScorer:
@@ -311,7 +387,7 @@ class LearnedScorer:
 
     def __init__(self, weights: Weights) -> None:
         self._weights = weights
-        self._window = FeatureWindow()
+        self._window = _FEATURE_SETS[weights.feature_set].window()
 
     @property
     def name(self) -> str:
@@ -366,8 +442,8 @@ def load_weights(weights: str | Path) -> Weights:
 
     Raises:
         OSError: The file cannot be read.
-        ValueError: The file is not valid JSON, has another format version, lacks the
-            training delay, or holds a malformed weight set.
+        ValueError: The file is not valid JSON, has an unsupported format or feature
+            set, lacks the training delay, or holds malformed presets or trees.
     """
     path = weights_path(weights).resolve()
     try:
