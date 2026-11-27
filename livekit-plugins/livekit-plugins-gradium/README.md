@@ -15,9 +15,23 @@ pip install livekit-plugins-gradium
 
 You'll need an API key from Gradium. It can be set as an environment variable: `GRADIUM_API_KEY`.
 
-You also need to deploy a model to Gradium and will need your model endpoint to configure the plugin.
+## Speech-to-text
 
-## `STT`: preemptive generation
+Use [`STTv2`](#sttv2-end-of-turn-detection-in-the-stt). `STT` is deprecated and will be
+removed in a future release; constructing it emits a `DeprecationWarning`.
+
+| `STT` (deprecated) | `STTv2` |
+|---|---|
+| `model_endpoint="wss://api.gradium.ai/api/speech/asr"`, `GRADIUM_MODEL_ENDPOINT` | `gradium_api="api.gradium.ai"`, `GRADIUM_API` (host only) |
+| `vad_threshold`, `vad_bucket`, `vad_confirm_steps`, `vad_start_threshold` | `eagerness`, and `overrides` for single knobs |
+| `preflight_trigger=None` | `overrides={"preflight": False}` |
+| `language`, `keywords`, `keyword_boost`, `temperature`, `log_level` | unchanged |
+| `sample_rate`, `encoding`, `buffer_size_seconds` | removed: the plugin always sends 24 kHz PCM in 80 ms frames |
+
+## `STT` (deprecated): preemptive generation
+
+> Deprecated: this section describes `gradium.STT`, kept for existing users. For new
+> agents, see [`STTv2`](#sttv2-end-of-turn-detection-in-the-stt).
 
 The STT ends a turn when the server's VAD detects a pause: it asks the server to flush the words
 the model still holds, and emits the final transcript on the server's reply. Before that, as soon

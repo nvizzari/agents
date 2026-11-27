@@ -16,6 +16,7 @@ from .stt_v2 import STTv2
 from .tts import TTS
 from .version import __version__
 
+# `STT`, `SpeechStream` and `PreflightTrigger` are deprecated: use `STTv2`.
 __all__ = [
     "PreflightTrigger",
     "STT",

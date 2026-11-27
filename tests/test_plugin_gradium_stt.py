@@ -16,7 +16,12 @@ from livekit import rtc
 from livekit.agents import APIConnectOptions, APIStatusError
 from livekit.agents.stt import SpeechEventType
 
-pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
+pytestmark = [
+    pytest.mark.unit,
+    pytest.mark.virtual_time,
+    # `gradium.STT` is deprecated but still supported: these tests keep covering it
+    pytest.mark.filterwarnings("ignore:gradium.STT is deprecated:DeprecationWarning"),
+]
 
 # no retries: the tests assert on the behaviour of the single attempt
 CONN_OPTS = APIConnectOptions(max_retry=0, timeout=5)
@@ -1274,3 +1279,12 @@ async def test_manual_flush_without_speech_answers_with_an_empty_final():
         assert events[0].alternatives[0].text == ""
     finally:
         await stream.aclose()
+
+
+def test_constructing_the_deprecated_stt_warns_and_names_its_replacement() -> None:
+    # Users of `gradium.STT` must learn it is going away, and what to move to, from the
+    # one place they all go through: building it.
+    from livekit.plugins.gradium import STT
+
+    with pytest.warns(DeprecationWarning, match="STTv2"):
+        STT(api_key="test-key")

@@ -21,6 +21,7 @@ import collections
 import dataclasses
 import json
 import os
+import warnings
 import weakref
 from dataclasses import dataclass
 from typing import Any, Literal, TypeAlias, get_args
@@ -53,8 +54,19 @@ bytes_per_frame = {
 
 SUPPORTED_SAMPLE_RATE = 24000
 
+# Everything in this module is deprecated in favor of `STTv2` (`.stt_v2`): the `STT`
+# class, its `SpeechStream`, `STTOptions`, `PreflightTrigger`, the `model_endpoint`
+# argument and the `GRADIUM_MODEL_ENDPOINT` environment variable. It is kept, unchanged,
+# for existing users; new work goes to `STTv2`.
+_DEPRECATION = (
+    "gradium.STT is deprecated and will be removed in a future release. Use "
+    "gradium.STTv2, which ends turns from all of Gradium's inactivity horizons instead "
+    "of one VAD threshold. `model_endpoint` becomes `gradium_api` (the host only), and "
+    "the `vad_*` and `preflight_trigger` options become `eagerness` and `overrides`."
+)
 
 PreflightTrigger: TypeAlias = Literal["vad_trip"]
+"""Deprecated with `STT`. `STTv2` controls preflight through the `preflight` override."""
 
 
 def _api_error(msg_data: dict[str, Any]) -> APIStatusError:
@@ -72,6 +84,12 @@ def _api_error(msg_data: dict[str, Any]) -> APIStatusError:
 
 @dataclass
 class STTOptions:
+    """Options of the deprecated `STT`.
+
+    .. deprecated::
+        Use :class:`livekit.plugins.gradium.STTv2`.
+    """
+
     sample_rate: int = SUPPORTED_SAMPLE_RATE
     buffer_size_seconds: float = 0.08
     encoding: str = "pcm_s16le"
@@ -97,6 +115,13 @@ class STTOptions:
 
 
 class STT(stt.STT):
+    """Gradium STT that ends turns on one VAD threshold.
+
+    .. deprecated::
+        Use :class:`livekit.plugins.gradium.STTv2`. Constructing this class emits a
+        `DeprecationWarning`.
+    """
+
     def __init__(
         self,
         *,
@@ -157,6 +182,8 @@ class STT(stt.STT):
 
         if is_given(vad_flush):
             logger.warning("'vad_flush' is deprecated and ignored: a VAD trip always flushes")
+
+        warnings.warn(_DEPRECATION, DeprecationWarning, stacklevel=2)
 
         super().__init__(
             capabilities=stt.STTCapabilities(
@@ -271,6 +298,13 @@ class STT(stt.STT):
 
 
 class SpeechStream(stt.SpeechStream):
+    """Stream of the deprecated `STT`.
+
+    .. deprecated::
+        Use :class:`livekit.plugins.gradium.STTv2`, whose streams are
+        `livekit.plugins.gradium.stt_v2.SpeechStream`.
+    """
+
     @dataclass
     class _VADFlush(stt.SpeechStream._FlushSentinel):
         """Ask the server to process the audio it holds and answer with `flushed`."""

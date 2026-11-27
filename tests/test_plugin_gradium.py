@@ -22,7 +22,12 @@ from livekit.agents import (
 from livekit.plugins.gradium import STT, TTS
 from livekit.plugins.gradium.stt import SpeechStream, STTOptions
 
-pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
+pytestmark = [
+    pytest.mark.unit,
+    pytest.mark.virtual_time,
+    # `gradium.STT` is deprecated but still supported: these tests keep covering it
+    pytest.mark.filterwarnings("ignore:gradium.STT is deprecated:DeprecationWarning"),
+]
 
 # no retries unless a test asks for them: they assert on the error of the single attempt
 CONN_OPTS = APIConnectOptions(max_retry=0, timeout=5)
