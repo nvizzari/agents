@@ -1,7 +1,7 @@
 # Gradium end-of-turn tools: data, scorer, simulator, presets
 
 Scripts that produce the scorer weights in
-`livekit/plugins/gradium/experimental/weights/`, the test fixture
+`livekit/plugins/gradium/stt_v2/weights/`, the test fixture
 `tests/gradium_scorer_steps.json`, and the presets stored in each weights file. They
 are not part of the wheel.
 
@@ -13,13 +13,13 @@ Everything under `data/` is generated, git-ignored, and can be deleted.
 | `collect.py` | replays turns through production Gradium and records every message | yes |
 | `train.py` | trains, evaluates and exports the scorer weights | no |
 | `simulate.py` | replays recordings through the plugin's `TurnMachine`; calibrates presets | no |
-| `live_check.py` | end-to-end check of `STTExperimental` at real-time pacing | yes |
+| `live_check.py` | end-to-end check of `STTv2` at real-time pacing | yes |
 | `noise.py` | pink and babble noise for the noisy replays (a library) | no |
 
 ## Environment
 
 Run from the repository root, in the workspace environment plus the research
-dependencies, so `livekit.plugins.gradium.experimental` is the code in this checkout:
+dependencies, so `livekit.plugins.gradium.stt_v2` is the code in this checkout:
 
 ```bash
 alias eot='uv run --no-sync --with scikit-learn --with pandas --with pyarrow \
@@ -49,7 +49,7 @@ these holds:
   `model_ext` names the model. The weights record the model they were trained against:
 
   ```bash
-  eot -c "from livekit.plugins.gradium.experimental.scorer import load_weights; \
+  eot -c "from livekit.plugins.gradium.stt_v2.scorer import load_weights; \
   w = load_weights('default'); print(w.model, w.meta['delay_in_frames'])"
   # 933b5345@150 10   (current weights)
   ```
@@ -140,10 +140,10 @@ these holds:
    ```
 
    This writes:
-   - `experimental/weights/default.json` (`gradium-eot-xling-v1`): trained on the 13
+   - `stt_v2/weights/default.json` (`gradium-eot-xling-v1`): trained on the 13
      non-English languages. English is never seen, so English numbers are held out.
      The plugin loads it under the name `default`.
-   - `experimental/weights/all-languages.json` (`gradium-eot-all-v1`): trained on all 14
+   - `stt_v2/weights/all-languages.json` (`gradium-eot-all-v1`): trained on all 14
      languages. It is in-sample for every benchmark language: never publish benchmark
      numbers computed with it.
    - `tests/gradium_scorer_steps.json`: the parity fixture (step 7).
@@ -215,8 +215,8 @@ these holds:
    Pass several `--tuned` files to combine the passive calibration with the post-flush
    ones (`tune --from-recording`); later files win per eagerness level. The command
    validates the result and refuses presets tuned at another model delay. The fallback's
-   presets have no file: copy them into `FALLBACK_PRESETS` in `experimental/profiles.py`.
-4. **Re-run eot-bench** with the experimental adapter and the new held-out weights; the
+   presets have no file: copy them into `FALLBACK_PRESETS` in `stt_v2/profiles.py`.
+4. **Re-run eot-bench** with its `GradiumExperimentalAdapter` and the new held-out weights; the
    English row must match `train.py report` within 20 ms at the 5% budget.
 5. **Acceptance.** Ship new weights only when, on English held out: latency at the 5%
    budget is no worse than the fallback's on the same recordings and no worse than the
@@ -238,7 +238,7 @@ these holds:
 ## Weights file versions
 
 Users pin weights files, and a pinned file must keep the behaviour it shipped with.
-Each kind of change has its own version in `experimental/scorer.py`:
+Each kind of change has its own version in `stt_v2/scorer.py`:
 
 | What changes | What to do |
 |---|---|
@@ -299,7 +299,7 @@ eot livekit-plugins/livekit-plugins-gradium/tools/eot/live_check.py --per-cohort
   --other fr ja de --concurrency 4
 ```
 
-Pushes 33 turns through `STTExperimental(...).stream()` at real-time pacing and checks
+Pushes 33 turns through `STTv2(...).stream()` at real-time pacing and checks
 the event order, preflight and final agreement, timestamps on the caller's timeline, a
 reconnect mid-stream, a manual flush and end of input. It also measures the flush round
 trip that `simulate.py --flush-rtt` models.

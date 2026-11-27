@@ -1,7 +1,7 @@
 """Paths, dataset access and the replay loop shared by the end-of-turn tools.
 
 Run every tool from the repository root with the overlay environment described in
-README.md, so that `livekit.plugins.gradium.experimental` resolves to the code in this
+README.md, so that `livekit.plugins.gradium.stt_v2` resolves to the code in this
 checkout. Downloaded parquet files are untrusted data: they live under `data/hf/` and are
 only ever opened by path.
 """
@@ -15,13 +15,13 @@ from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
-from livekit.plugins.gradium.experimental.signals import Step, Word, parse
+from livekit.plugins.gradium.stt_v2.signals import Step, Word, parse
 
 TOOLS_DIR = Path(__file__).resolve().parent
 DATA_DIR = TOOLS_DIR / "data"
 HF_DIR = DATA_DIR / "hf"
 RAW_DIR = DATA_DIR / "raw"
-WEIGHTS_DIR = TOOLS_DIR.parents[1] / "livekit" / "plugins" / "gradium" / "experimental" / "weights"
+WEIGHTS_DIR = TOOLS_DIR.parents[1] / "livekit" / "plugins" / "gradium" / "stt_v2" / "weights"
 FIXTURE_PATH = TOOLS_DIR.parents[3] / "tests" / "gradium_scorer_steps.json"
 
 DATASET = "livekit/eot-bench-data"

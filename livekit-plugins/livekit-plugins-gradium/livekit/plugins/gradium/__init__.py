@@ -10,16 +10,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .experimental import STTExperimental
 from .log import logger
 from .stt import STT, PreflightTrigger, SpeechStream
+from .stt_v2 import STTv2
 from .tts import TTS
 from .version import __version__
 
 __all__ = [
     "PreflightTrigger",
     "STT",
-    "STTExperimental",
+    "STTv2",
     "SpeechStream",
     "logger",
     "TTS",

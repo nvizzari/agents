@@ -1,4 +1,4 @@
-"""Tests for `STTExperimental`: its turn state machine, presets and websocket stream.
+"""Tests for `STTv2`: its turn state machine, presets and websocket stream.
 
 Machine tests drive `TurnMachine` directly with scripted scores (the fake scorer returns
 the first horizon probability as the score). Stream tests run the real stream against a
@@ -22,8 +22,8 @@ import pytest
 from livekit import rtc
 from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError
 from livekit.agents.stt import SpeechEvent, SpeechEventType
-from livekit.plugins.gradium.experimental import machine as m, signals
-from livekit.plugins.gradium.experimental.profiles import TurnProfile, preset
+from livekit.plugins.gradium.stt_v2 import machine as m, signals
+from livekit.plugins.gradium.stt_v2.profiles import TurnProfile, preset
 
 pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
 
@@ -576,12 +576,12 @@ def make_stream(
     **kwargs: Any,
 ) -> tuple[Any, Any, FakeSession]:
     """A provider and stream on `sockets`; `pinned` sets every knob to PROFILE."""
-    from livekit.plugins.gradium import STTExperimental
+    from livekit.plugins.gradium import STTv2
 
     session = FakeSession(*sockets)
     if pinned:
         kwargs["overrides"] = dataclasses.asdict(PROFILE)
-    provider = STTExperimental(
+    provider = STTv2(
         api_key="test-key",
         http_session=session,  # type: ignore[arg-type]
         **kwargs,
@@ -867,7 +867,7 @@ async def test_language_reaches_the_server_as_given(language: str) -> None:
 async def test_api_host_selects_the_websocket_url(monkeypatch: pytest.MonkeyPatch) -> None:
     # Users choose the API host only; scheme and path belong to the plugin. A full URL
     # (the old `model_endpoint` form) must fail at construction, not at connect time.
-    from livekit.plugins.gradium import STTExperimental
+    from livekit.plugins.gradium import STTv2
 
     monkeypatch.setenv("GRADIUM_API", "env.example.test")
     for kwargs, host in (
@@ -882,7 +882,7 @@ async def test_api_host_selects_the_websocket_url(monkeypatch: pytest.MonkeyPatc
         await stream.aclose()
         assert session.urls == [f"wss://{host}/api/speech/asr"]
     with pytest.raises(ValueError):
-        STTExperimental(api_key="test-key", gradium_api="wss://api.gradium.ai/api/speech/asr")
+        STTv2(api_key="test-key", gradium_api="wss://api.gradium.ai/api/speech/asr")
 
 
 @pytest.mark.parametrize(
@@ -895,7 +895,7 @@ async def test_thresholds_follow_the_scorer_that_loaded(
     # or delay differs from the training configuration, the stream falls back to
     # min(p2, p3) and must also switch to the thresholds calibrated for it; otherwise the
     # preset's false cut-off budget no longer holds.
-    from livekit.plugins.gradium.experimental.scorer import LearnedScorer, load_weights
+    from livekit.plugins.gradium.stt_v2.scorer import LearnedScorer, load_weights
 
     weights = load_weights("default")
     model = weights.model if model_matches else "another-model"
@@ -919,7 +919,7 @@ async def test_thresholds_follow_the_scorer_that_loaded(
 async def test_stream_runs_the_presets_of_its_weights_file(tmp_path: Any) -> None:
     # Pinning a weights file pins the behaviour: the stream takes its thresholds from
     # the file whose trees produce the score, not from the plugin release.
-    from livekit.plugins.gradium.experimental.scorer import WEIGHTS_DIR, load_weights
+    from livekit.plugins.gradium.stt_v2.scorer import WEIGHTS_DIR, load_weights
 
     data = json.loads((WEIGHTS_DIR / "default.json").read_text())
     data["presets"]["balanced"]["commit_threshold"] = 0.97
@@ -940,7 +940,7 @@ async def test_threshold_overrides_tuned_for_another_scorer_are_reported(
     # A threshold override is a score of the scorer it was tuned against. When the user
     # says which one, and another scorer runs (new weights, or the fallback), the stream
     # must say the override no longer means the same instead of applying it silently.
-    from livekit.plugins.gradium.experimental.scorer import load_weights
+    from livekit.plugins.gradium.stt_v2.scorer import load_weights
 
     ws = FakeWebSocket([Server.ready(load_weights("default").model), *Server.word("ok", 0.0, 0.2)])
     _, stream, _ = make_stream(
@@ -963,7 +963,7 @@ async def test_scorer_is_reselected_when_server_delay_changes_on_reconnect() -> 
     # The scorer is chosen per connection, from what that connection's `ready` reports.
     # A reconnect that lands on another delay must drop the learned scorer: its
     # word-timing features would no longer mean what they meant in training.
-    from livekit.plugins.gradium.experimental.scorer import (
+    from livekit.plugins.gradium.stt_v2.scorer import (
         FallbackScorer,
         LearnedScorer,
         load_weights,

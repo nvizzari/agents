@@ -84,20 +84,19 @@ The trade-off:
 - A sound the model does not transcribe (a breath, an "mm") while the VAD stays above the
   threshold does not keep the turn open.
 
-## `STTExperimental`: end-of-turn detection in the STT
+## `STTv2`: end-of-turn detection in the STT
 
-`STTExperimental` decides when the user's turn is over from Gradium's own signals, so the
+`STTv2` decides when the user's turn is over from Gradium's own signals, so the
 session needs no separate turn detector. Use it with `turn_detection="stt"` when you want
 one model for transcription and turn-taking, in a language the server supports.
-It is experimental: read "Known limits" before choosing it over the LiveKit turn
-detector.
+Read "Known limits" before choosing it over the LiveKit turn detector.
 
 ```python
 from livekit.agents import AgentSession, TurnHandlingOptions
 from livekit.plugins import gradium
 
 session = AgentSession(
-    stt=gradium.STTExperimental(eagerness="balanced", language="en"),
+    stt=gradium.STTv2(eagerness="balanced", language="en"),
     turn_handling=TurnHandlingOptions(
         turn_detection="stt",
         # the STT has already waited for the silence: do not add the default 0.5 s floor
@@ -147,7 +146,7 @@ How to read it:
   fixed policy), reaches 874 ms.
 
 Any knob can be changed on top of a preset with `overrides`, for example
-`gradium.STTExperimental(eagerness="balanced", overrides={"max_silence": 2.5})`.
+`gradium.STTv2(eagerness="balanced", overrides={"max_silence": 2.5})`.
 
 ### Preflight
 
@@ -190,13 +189,13 @@ quiet on these turns):
 Steady noise mostly adds cut-offs; a stricter preset brings them back. Background
 voices are worse: the model hears them as the user still talking, so the silence clock
 never starts and turns end seconds late (with `balanced` at 10 dB, 31% of turns had not
-ended 3.5 s into the silence). Do not use `STTExperimental` where other people talk near
+ended 3.5 s into the silence). Do not use `STTv2` where other people talk near
 the microphone. A `noisy` variant with stricter thresholds was calibrated and dropped: it
 did no better than the next stricter eagerness.
 
 ### Scorer weights and the fallback
 
-The learned scorer ships as `experimental/weights/default.json`, trained against one
+The learned scorer ships as `stt_v2/weights/default.json`, trained against one
 server model (`933b5345@150`). When the server reports another model in its `ready`
 message, or the file cannot be read, the stream logs a warning and uses `min(p2, p3)`
 (the 2 s and 3 s horizons) with thresholds calibrated for that score, preflight off:
@@ -247,7 +246,7 @@ and a real-time end-to-end check (`live_check.py`).
 
 Every 80 ms the server sends a step: the probability that the speaker stays silent for
 the next 0.5, 1, 2 and 3 seconds. A scorer turns each step into one end-of-turn score, and
-a state machine (`experimental/machine.py`) acts on the score. The machine's only clock is
+a state machine (`stt_v2/machine.py`) acts on the score. The machine's only clock is
 the audio time carried by the steps, so a replay of the same stream takes the same
 decisions.
 
@@ -292,7 +291,7 @@ against one weights file means something else under another, or under the fallba
 Name the weights you tuned against and the stream warns when another scorer runs:
 
 ```python
-gradium.STTExperimental(
+gradium.STTv2(
     overrides={"commit_threshold": 0.9},
     overrides_tuned_for="gradium-eot-xling-v1",  # the `name` in the weights file
 )

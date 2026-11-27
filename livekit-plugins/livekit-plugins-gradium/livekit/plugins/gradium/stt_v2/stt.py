@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""`STTExperimental`: Gradium speech-to-text that owns end-of-turn detection.
+"""`STTv2`: Gradium speech-to-text that owns end-of-turn detection.
 
 The stream only does I/O: it connects, sends audio in 80 ms frames, parses server
 messages with `signals.parse`, feeds them to `machine.TurnMachine` and turns the
@@ -214,7 +214,7 @@ def _stt_url(gradium_api: str) -> str:
     return f"wss://{gradium_api}{_STT_PATH}"
 
 
-class STTExperimental(stt.STT):
+class STTv2(stt.STT):
     def __init__(
         self,
         *,
@@ -342,7 +342,7 @@ class STTExperimental(stt.STT):
         language: NotGivenOr[str] = NOT_GIVEN,
         conn_options: APIConnectOptions,
     ) -> stt.SpeechEvent:
-        raise NotImplementedError("STTExperimental only supports streaming")
+        raise NotImplementedError("STTv2 only supports streaming")
 
     def stream(
         self,
@@ -428,7 +428,7 @@ class SpeechStream(stt.SpeechStream):
     def __init__(
         self,
         *,
-        stt: STTExperimental,
+        stt: STTv2,
         conn_options: APIConnectOptions,
         settings: _Settings,
         api_key: str,
@@ -476,7 +476,7 @@ class SpeechStream(stt.SpeechStream):
         temperature: NotGivenOr[float | None] = NOT_GIVEN,
         log_level: NotGivenOr[LogLevel | None] = NOT_GIVEN,
     ) -> None:
-        """Same as `STTExperimental.update_options`, for this stream only."""
+        """Same as `STTv2.update_options`, for this stream only."""
         self._apply_settings(
             self._settings.updated(
                 eagerness=eagerness,

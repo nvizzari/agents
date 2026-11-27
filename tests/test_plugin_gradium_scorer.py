@@ -1,4 +1,4 @@
-"""Tests for the Gradium end-of-turn scorer (`gradium.experimental.scorer`)."""
+"""Tests for the Gradium end-of-turn scorer (`gradium.stt_v2.scorer`)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from livekit.plugins.gradium.experimental.scorer import (
+from livekit.plugins.gradium.stt_v2.scorer import (
     WEIGHTS_DIR,
     FallbackScorer,
     LearnedScorer,
@@ -19,7 +19,7 @@ from livekit.plugins.gradium.experimental.scorer import (
     load_scorer,
     load_weights,
 )
-from livekit.plugins.gradium.experimental.signals import Step, Word
+from livekit.plugins.gradium.stt_v2.signals import Step, Word
 
 pytestmark = pytest.mark.unit
 

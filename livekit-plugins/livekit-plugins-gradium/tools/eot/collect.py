@@ -67,15 +67,15 @@ from common import (  # noqa: E402
     raw_path,
 )
 
-from livekit.plugins.gradium.experimental.machine import SendFlush, TurnMachine  # noqa: E402
-from livekit.plugins.gradium.experimental.profiles import TurnProfile, preset  # noqa: E402
-from livekit.plugins.gradium.experimental.scorer import (  # noqa: E402
+from livekit.plugins.gradium.stt_v2.machine import SendFlush, TurnMachine  # noqa: E402
+from livekit.plugins.gradium.stt_v2.profiles import TurnProfile, preset  # noqa: E402
+from livekit.plugins.gradium.stt_v2.scorer import (  # noqa: E402
     LearnedScorer,
     Weights,
     load_scorer,
     load_weights,
 )
-from livekit.plugins.gradium.experimental.signals import Step, parse  # noqa: E402
+from livekit.plugins.gradium.stt_v2.signals import Step, parse  # noqa: E402
 
 URL = "wss://api.gradium.ai/api/speech/asr"
 SAMPLE_RATE = 24000

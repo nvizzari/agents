@@ -79,7 +79,7 @@ from common import (  # noqa: E402
     read_records,
 )
 
-from livekit.plugins.gradium.experimental.machine import (  # noqa: E402
+from livekit.plugins.gradium.stt_v2.machine import (  # noqa: E402
     EndOfSpeech,
     Preflight,
     SendFlush,
@@ -87,11 +87,11 @@ from livekit.plugins.gradium.experimental.machine import (  # noqa: E402
     TurnMachine,
     TurnState,
 )
-from livekit.plugins.gradium.experimental.profiles import (  # noqa: E402
+from livekit.plugins.gradium.stt_v2.profiles import (  # noqa: E402
     TurnProfile,
     preset,
 )
-from livekit.plugins.gradium.experimental.scorer import (  # noqa: E402
+from livekit.plugins.gradium.stt_v2.scorer import (  # noqa: E402
     FallbackScorer,
     FeatureWindow,
     LearnedScorer,
@@ -99,7 +99,7 @@ from livekit.plugins.gradium.experimental.scorer import (  # noqa: E402
     Weights,
     load_weights,
 )
-from livekit.plugins.gradium.experimental.signals import (  # noqa: E402
+from livekit.plugins.gradium.stt_v2.signals import (  # noqa: E402
     Flushed,
     Signal,
     Step,

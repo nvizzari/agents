@@ -46,8 +46,8 @@ from sklearn.ensemble import HistGradientBoostingClassifier  # noqa: E402
 from sklearn.metrics import roc_auc_score  # noqa: E402
 from sklearn.model_selection import GroupKFold  # noqa: E402
 
-from livekit.plugins.gradium.experimental.profiles import PresetTable  # noqa: E402
-from livekit.plugins.gradium.experimental.scorer import (  # noqa: E402
+from livekit.plugins.gradium.stt_v2.profiles import PresetTable  # noqa: E402
+from livekit.plugins.gradium.stt_v2.scorer import (  # noqa: E402
     FEATURE_SET,
     FEATURES,
     FORMAT_VERSION,
@@ -55,7 +55,7 @@ from livekit.plugins.gradium.experimental.scorer import (  # noqa: E402
     load_weights,
     weights_path,
 )
-from livekit.plugins.gradium.experimental.signals import Step, Word  # noqa: E402
+from livekit.plugins.gradium.stt_v2.signals import Step, Word  # noqa: E402
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 import_harness()
@@ -718,7 +718,7 @@ def cmd_timing(args: argparse.Namespace) -> None:
     """Wall time of `LearnedScorer.on_step` (features + trees) on recorded English streams."""
     import time
 
-    from livekit.plugins.gradium.experimental.scorer import LearnedScorer, load_weights
+    from livekit.plugins.gradium.stt_v2.scorer import LearnedScorer, load_weights
 
     weights = load_weights("default")
     per_step: list[float] = []
@@ -744,7 +744,7 @@ def cmd_policy_sim(args: argparse.Namespace) -> None:
     """How often EagerPolicy would flush on the passive streams, per span label."""
     from collect import EagerPolicy, EagerSettings
 
-    from livekit.plugins.gradium.experimental.scorer import LearnedScorer, load_weights
+    from livekit.plugins.gradium.stt_v2.scorer import LearnedScorer, load_weights
 
     weights = load_weights(DATA_DIR / "policy.json")
     langs = args.lang or ["en"]

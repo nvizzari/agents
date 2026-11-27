@@ -1,8 +1,8 @@
-"""Live end-to-end check of `STTExperimental` against production Gradium, without a room.
+"""Live end-to-end check of `STTv2` against production Gradium, without a room.
 
     python tools/eot/live_check.py --per-cohort 10 --other fr ja de --concurrency 6
 
-Each dataset turn is pushed through `STTExperimental(...).stream()` in 20 ms frames at
+Each dataset turn is pushed through `STTv2(...).stream()` in 20 ms frames at
 real-time pacing, followed by `--tail` seconds of digital silence, then `end_input()`.
 Every `SpeechEvent` is recorded with its wall time. Scenarios, assigned round-robin:
 
@@ -53,11 +53,11 @@ from common import DATA_DIR, import_harness, iter_rows, load_api_key  # noqa: E4
 from livekit import rtc  # noqa: E402
 from livekit.agents import APIConnectOptions  # noqa: E402
 from livekit.agents.stt import SpeechEventType  # noqa: E402
-from livekit.plugins.gradium.experimental import signals  # noqa: E402
-from livekit.plugins.gradium.experimental.machine import SendFlush  # noqa: E402
-from livekit.plugins.gradium.experimental.stt import (  # noqa: E402
+from livekit.plugins.gradium.stt_v2 import signals  # noqa: E402
+from livekit.plugins.gradium.stt_v2.machine import SendFlush  # noqa: E402
+from livekit.plugins.gradium.stt_v2.stt import (  # noqa: E402
     SAMPLE_RATE,
-    STTExperimental,
+    STTv2,
 )
 
 FRAME_MS = 20
@@ -163,7 +163,7 @@ async def run_turn(
         audio_s=audio_s,
         eot_start=float(eot[0]["start"]) if eot else None,
     )
-    provider = STTExperimental(
+    provider = STTv2(
         api_key=key,
         http_session=http,
         eagerness=args.eagerness,
