@@ -112,8 +112,8 @@ EPS = 1e-6
 NON_EN = tuple(lang for lang in LANGUAGES if lang != "en")
 MIN_HOLD, MAX_HOLD = 0.2, 5.0  # harness filter on hold spans
 MIN_SPAN = 0.1  # harness minimum silence span
-# Wall time from a flush to its `flushed`, at real-time pacing. Default from the plan's
-# finding 4 (316 ms); `live_check.py` measures it and the reports name the value used.
+# Wall time from a flush to its `flushed`, at real-time pacing. Default from a
+# measurement (316 ms); `live_check.py` measures it and the reports name the value used.
 DEFAULT_FLUSH_RTT = 0.32
 DEFAULT_LEAD = 0.16
 FRAMEWORK_PREFLIGHT_LIMIT = 3  # PreemptiveGenerationOptions.max_retries default

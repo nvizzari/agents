@@ -1,8 +1,10 @@
 """Train, evaluate and export the learned end-of-turn scorer.
 
-    python tools/eot/train.py report    # every comparison in the plan's results section
+    python tools/eot/train.py report    # every comparison in the scorer comparisons
     python tools/eot/train.py policy    # passive-only weights for `collect.py --mode flush`
     python tools/eot/train.py export    # bundled weights + the test fixture
+    python tools/eot/train.py set-presets --weights default --tuned data/sim/tune_x.json
+                                        # write calibrated presets into a weights file
     python tools/eot/train.py export-held-out --out DIR   # one file per language, for eot-bench
 
 Features come from running `FeatureWindow` (the plugin's own code) over the recorded
@@ -44,10 +46,14 @@ from sklearn.ensemble import HistGradientBoostingClassifier  # noqa: E402
 from sklearn.metrics import roc_auc_score  # noqa: E402
 from sklearn.model_selection import GroupKFold  # noqa: E402
 
+from livekit.plugins.gradium.experimental.profiles import PresetTable  # noqa: E402
 from livekit.plugins.gradium.experimental.scorer import (  # noqa: E402
+    FEATURE_SET,
     FEATURES,
     FORMAT_VERSION,
     FeatureWindow,
+    load_weights,
+    weights_path,
 )
 from livekit.plugins.gradium.experimental.signals import Step, Word  # noqa: E402
 
@@ -208,7 +214,7 @@ def export_forest(model: HistGradientBoostingClassifier, features: list[str]) ->
 def on_plan_grid(df: pd.DataFrame) -> np.ndarray:
     """Grid points on the 100 ms grid, without the span end the harness appends.
 
-    The plan's evidence table was computed on this grid. The harness grid (and every
+    Early research numbers were computed on this grid. The harness grid (and every
     committed prediction file) also scores the span end itself, which gives the score one
     more chance to cut off a hold: about 80 ms more latency at the 5% budget for Gradium.
     """
@@ -495,8 +501,31 @@ def training_meta(langs: list[str], modes: list[str], df: pd.DataFrame) -> dict[
     }
 
 
+def carried_presets(path: Path) -> dict[str, Any]:
+    """Presets for weights about to be written at `path`.
+
+    Thresholds can only be calibrated once the trees exist, so a fresh export carries the
+    presets of the file it replaces, or of the bundled default when there is none. They
+    are stale until `simulate.py tune` has run on the new trees and `set-presets` has
+    written the result.
+    """
+    try:
+        presets = load_weights(path).presets
+        origin = f"carried over from the previous {path.name}"
+    except (OSError, ValueError):
+        presets, origin = load_weights("default").presets, "copied from the bundled default"
+    print(f"{path.name}: presets are {origin}; re-calibrate, then run `set-presets`")
+    return presets.to_dict()
+
+
 def write_weights(
-    name: str, description: str, langs: list[str], args: argparse.Namespace, *, with_flush: bool
+    name: str,
+    description: str,
+    langs: list[str],
+    args: argparse.Namespace,
+    *,
+    with_flush: bool,
+    presets: dict[str, Any],
 ) -> dict[str, Any]:
     passive = tables("passive", args.rebuild)
     p_rows = passive[passive.language.isin(langs)]
@@ -520,6 +549,8 @@ def write_weights(
         "delay_in_frames": ready["delay_in_frames"],
         "training": training,
         "params": {k: v for k, v in PARAMS.items() if k != "early_stopping"},
+        "feature_set": FEATURE_SET,
+        "presets": presets,
         "sets": {k: export_forest(m, f) for k, (m, f) in models.items()},
     }
     return {"spec": spec, "models": models}
@@ -560,6 +591,8 @@ def cmd_policy(args: argparse.Namespace) -> None:
         list(NON_EN),
         args,
         with_flush=False,
+        # unused: the flush collector reads the score only
+        presets=load_weights("default").presets.to_dict(),
     )
     save(out["spec"], DATA_DIR / "policy.json")
 
@@ -613,6 +646,7 @@ def cmd_export(args: argparse.Namespace) -> None:
         list(NON_EN),
         args,
         with_flush=True,
+        presets=carried_presets(WEIGHTS_DIR / "default.json"),
     )
     save(default["spec"], WEIGHTS_DIR / "default.json")
     full = write_weights(
@@ -622,6 +656,7 @@ def cmd_export(args: argparse.Namespace) -> None:
         list(LANGUAGES),
         args,
         with_flush=True,
+        presets=carried_presets(WEIGHTS_DIR / "all-languages.json"),
     )
     save(full["spec"], WEIGHTS_DIR / "all-languages.json")
     write_fixture(default["models"], "default")
@@ -644,8 +679,39 @@ def cmd_export_held_out(args: argparse.Namespace) -> None:
             others,
             args,
             with_flush=True,
+            # the benchmark reads the score only; these mirror the bundled default
+            presets=load_weights("default").presets.to_dict(),
         )["spec"]
         save(spec, out_dir / f"{lang}.json")
+
+
+def cmd_set_presets(args: argparse.Namespace) -> None:
+    """Write calibrated presets into a weights file.
+
+    Each `--tuned` file is an output of `simulate.py tune`: eagerness -> {"profile": ...}.
+    Levels absent from every file keep the presets the weights file already has.
+    """
+    path = weights_path(args.weights)
+    spec = json.loads(path.read_text())
+    current = load_weights(path)
+    knobs = current.presets.to_dict()
+    for tuned_path in args.tuned:
+        for level, entry in json.loads(Path(tuned_path).read_text()).items():
+            profile = dict(entry["profile"])
+            delay = profile.pop("delay_in_frames")
+            if delay != current.delay_in_frames:
+                raise SystemExit(
+                    f"{tuned_path}: {level} was tuned at delay_in_frames={delay}, the weights "
+                    f"were trained at {current.delay_in_frames}"
+                )
+            profile.pop("weights")
+            knobs[level] = profile
+            print(f"{level}: from {tuned_path}")
+    # validates levels, knob names, ranges and ordering
+    table = PresetTable.from_dict(knobs, delay_in_frames=current.delay_in_frames)
+    sets = spec.pop("sets")
+    spec.update(presets=table.to_dict(), sets=sets)
+    save(spec, path)
 
 
 def cmd_timing(args: argparse.Namespace) -> None:
@@ -730,6 +796,9 @@ def main() -> None:
     held = sub.add_parser("export-held-out")
     held.add_argument("--out", required=True, help="directory for <lang>.json")
     held.add_argument("--lang", nargs="+", choices=LANGUAGES, help="default: all but en")
+    presets = sub.add_parser("set-presets")
+    presets.add_argument("--weights", required=True, help="bundled name or path to a weights file")
+    presets.add_argument("--tuned", nargs="+", required=True, help="`simulate.py tune` outputs")
     sub.add_parser("timing")
     sim = sub.add_parser("policy-sim")
     sim.add_argument("--lang", nargs="+", choices=LANGUAGES)
@@ -744,6 +813,7 @@ def main() -> None:
         "policy": cmd_policy,
         "export": cmd_export,
         "export-held-out": cmd_export_held_out,
+        "set-presets": cmd_set_presets,
         "policy-sim": cmd_policy_sim,
         "timing": cmd_timing,
     }[args.cmd](args)

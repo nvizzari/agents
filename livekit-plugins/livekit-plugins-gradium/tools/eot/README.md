@@ -2,10 +2,8 @@
 
 Scripts that produce the scorer weights in
 `livekit/plugins/gradium/experimental/weights/`, the test fixture
-`tests/gradium_scorer_steps.json`, and the preset values in
-`experimental/profiles.py`. They are not part of the wheel. Results and the reasoning
-behind the choices are in `../../STT_EXPERIMENTAL_PLAN.md`, sections "Results: scorer
-(steps 2-3)" and "Results: simulator and presets (step 4)".
+`tests/gradium_scorer_steps.json`, and the presets stored in each weights file. They
+are not part of the wheel.
 
 Everything under `data/` is generated, git-ignored, and can be deleted.
 
@@ -127,7 +125,7 @@ these holds:
      --concurrency 12 --delay-in-frames 10
    ```
 
-5. **Evaluate** before exporting (prints the tables of the plan's results section and
+5. **Evaluate** before exporting (prints the scorer comparison tables and
    writes `data/results_passive.json`, `data/results_flush.json`):
 
    ```bash
@@ -150,8 +148,10 @@ these holds:
      numbers computed with it.
    - `tests/gradium_scorer_steps.json`: the parity fixture (step 7).
 
-   The file layout version (`format`) is `FORMAT_VERSION` in `experimental/scorer.py`;
-   bump it only when the layout changes, since the plugin rejects any other version. The
+   A weights file is a complete detector version: trees, the feature definitions they
+   read (`feature_set`), and the presets calibrated for them (`presets`). An export
+   carries over the presets of the file it replaces; they are stale until step 5.3. See
+   "Weights file versions" below before changing the layout or a feature. The
    recorded `model` and `delay_in_frames` are copied from the `ready` messages of the
    recordings; `train.py` refuses to export when the recordings span more than one model
    or delay (a collection that straddled a server update). No value is typed by hand.
@@ -203,11 +203,21 @@ these holds:
 
 3. **Re-calibrate the presets.** Thresholds are tied to the weights and to the server
    model: a threshold tuned on one score scale is wrong on another. Re-run the
-   calibration and the reports of "Simulator and presets" below, and copy the tuned
-   values into `_LEARNED` and `_FALLBACK` in `experimental/profiles.py`.
+   calibration and the reports of "Simulator and presets" below, then write the tuned
+   learned presets into the weights file:
+
+   ```bash
+   eot livekit-plugins/livekit-plugins-gradium/tools/eot/train.py set-presets \
+     --weights default \
+     --tuned livekit-plugins/livekit-plugins-gradium/tools/eot/data/sim/tune_learned_quiet_passive.json
+   ```
+
+   Pass several `--tuned` files to combine the passive calibration with the post-flush
+   ones (`tune --from-recording`); later files win per eagerness level. The command
+   validates the result and refuses presets tuned at another model delay. The fallback's
+   presets have no file: copy them into `FALLBACK_PRESETS` in `experimental/profiles.py`.
 4. **Re-run eot-bench** with the experimental adapter and the new held-out weights; the
-   English row must match `train.py report` within 20 ms at the 5% budget (the plan's
-   step 6 gate).
+   English row must match `train.py report` within 20 ms at the 5% budget.
 5. **Acceptance.** Ship new weights only when, on English held out: latency at the 5%
    budget is no worse than the fallback's on the same recordings and no worse than the
    previous weights by more than 30 ms (the noise level between feature sets); each
@@ -222,6 +232,22 @@ these holds:
 - Publish numbers computed in-sample: `all-languages.json` on any benchmark language,
   or a leave-one-language-out file on its own language.
 - Reuse preset thresholds across weight sets or server models. Re-calibrate.
+- Change what an existing feature computes once weights trained on it are released.
+  Files already deployed depend on it; see below.
+
+## Weights file versions
+
+Users pin weights files, and a pinned file must keep the behaviour it shipped with.
+Each kind of change has its own version in `experimental/scorer.py`:
+
+| What changes | What to do |
+|---|---|
+| New trees or presets, same layout and features | Export under a new `name`. To keep the old behaviour available, ship the new file under a new file name and leave the old one in place. |
+| A new feature | Add it to `FeatureWindow` under a new name. Files list the features they read, so older files are unaffected. |
+| An existing feature must compute differently | Add a feature set: a new `FeatureWindow` class registered under a new number in `_FEATURE_SETS`, and set `FEATURE_SET` to it. The old class stays, frozen, for the files trained on it. |
+| The file layout | Add a parser under a new number in `_PARSERS` and set `FORMAT_VERSION` to it. Existing parsers stay. |
+
+Today there is one layout (format 1) and one feature set (1).
 
 ## Simulator and presets
 
@@ -236,7 +262,7 @@ eot livekit-plugins/livekit-plugins-gradium/tools/eot/simulate.py check
 # calibrate all presets with preflight off, on the 13 non-English languages
 eot livekit-plugins/livekit-plugins-gradium/tools/eot/simulate.py --scorer learned tune --joint
 eot livekit-plugins/livekit-plugins-gradium/tools/eot/simulate.py --scorer fallback tune --joint
-# report the presets in profiles.py on English (held out) and the other languages
+# report the presets of the bundled weights on English (held out) and the other languages
 eot livekit-plugins/livekit-plugins-gradium/tools/eot/simulate.py --scorer learned report --cohorts
 # PAUSED entry against the annotated silence onset
 eot livekit-plugins/livekit-plugins-gradium/tools/eot/simulate.py --scorer learned lag --preset balanced
