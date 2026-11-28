@@ -933,6 +933,39 @@ async def test_stream_runs_the_presets_of_its_weights_file(tmp_path: Any) -> Non
         assert stream.machine.profile.commit_threshold == 0.97
 
 
+async def test_stream_scores_with_the_weight_set_of_its_language(tmp_path: Any) -> None:
+    # With a per-language weights file, the connection's language picks the weight set
+    # and its presets; a language the file has no set for runs the fallback scorer with
+    # the fallback's thresholds. Switching language reconnects and re-selects both.
+    from livekit.plugins.gradium.stt_v2.scorer import (
+        WEIGHTS_DIR,
+        FallbackScorer,
+        LearnedScorer,
+        load_weights,
+    )
+
+    single = json.loads((WEIGHTS_DIR / "default.json").read_text())
+    single.pop("format")
+    single["presets"]["balanced"]["commit_threshold"] = 0.97
+    path = tmp_path / "per-language.json"
+    path.write_text(json.dumps({"format": 2, "languages": {"fr": single}}))
+    model = load_weights("default").model
+    first = FakeWebSocket([Server.ready(model), *Server.word("hello", 0.0, 0.2)])
+    second = FakeWebSocket([Server.ready(model), *Server.word("bonjour", 0.0, 0.2)])
+    provider, stream, _ = make_stream(first, second, pinned=False, weights=path, language="en")
+    fallback = preset("balanced", {"weights": path}, scorer="fallback")
+    assert provider.profile == fallback
+
+    async with stream:
+        await collect(stream, until=is_type(SpeechEventType.INTERIM_TRANSCRIPT))
+        assert isinstance(stream.machine.scorer, FallbackScorer)
+        assert stream.machine.profile == fallback
+        stream.update_options(language="fr")
+        await collect(stream, until=is_type(SpeechEventType.INTERIM_TRANSCRIPT))
+        assert isinstance(stream.machine.scorer, LearnedScorer)
+        assert stream.machine.profile.commit_threshold == 0.97
+
+
 @pytest.mark.parametrize(("tuned_for", "warns"), [("gradium-eot-xling-v1", False), ("other", True)])
 async def test_threshold_overrides_tuned_for_another_scorer_are_reported(
     tuned_for: str, warns: bool, caplog: pytest.LogCaptureFixture

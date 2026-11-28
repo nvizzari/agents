@@ -13,7 +13,7 @@ import json
 import math
 import re
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -82,11 +82,15 @@ class FallbackScorer:
 
 
 FORMAT_VERSION = 1
-"""Version of the weights file layout the tools write.
+"""Version of the single weight set layout the tools write.
 
 Files are parsed by layout version, one parser per version (`_PARSERS`). A new layout
 adds a parser and keeps the existing ones, so files already deployed keep loading with
-the behaviour they shipped with.
+the behaviour they shipped with:
+
+- 1: one weight set, used for every language.
+- 2: one weight set per language, under `languages`, each laid out as a format 1 file
+  without its `format` field. A language with no entry runs the fallback scorer.
 """
 
 DEFAULT_WEIGHTS = "default"
@@ -321,13 +325,42 @@ class Weights:
     meta: dict[str, Any]
     """The file without its trees: training data description, hyper-parameters."""
 
+
+@dataclass(frozen=True)
+class WeightsFile:
+    """A validated weights file: one weight set for every language, or one per language."""
+
+    shared: Weights | None
+    """The weight set of a format 1 file, used whatever the language."""
+    languages: Mapping[str, Weights]
+    """Language code (lower case) -> weight set, for a format 2 file."""
+
+    def for_language(self, language: str | None) -> Weights | None:
+        """The weight set that scores `language`; None when the file has none for it.
+
+        A format 2 entry is matched on the full code (`en-us`), then on its primary
+        subtag (`en`), case-insensitively. `"any"` matches only an `any` entry.
+        """
+        if self.shared is not None:
+            return self.shared
+        if language is None:
+            return None
+        code = language.strip().lower().replace("_", "-")
+        return self.languages.get(code) or self.languages.get(code.split("-")[0])
+
+    @property
+    def names(self) -> list[str]:
+        """The `name` of every weight set in the file."""
+        sets = [self.shared] if self.shared is not None else self.languages.values()
+        return sorted({w.name for w in sets})
+
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> Weights:
+    def from_dict(cls, data: dict[str, Any]) -> WeightsFile:
         """Validate a decoded weights file of any supported format.
 
         Raises:
             ValueError: An unsupported format or feature set, or malformed content.
-            KeyError, TypeError, AttributeError: Malformed content; `load_weights`
+            KeyError, TypeError, AttributeError: Malformed content; `load_weights_file`
                 turns these into ValueError.
         """
         if not isinstance(data, dict):
@@ -369,7 +402,8 @@ def _build(data: dict[str, Any], *, feature_set: int, presets: PresetTable) -> W
     )
 
 
-def _parse_v1(data: dict[str, Any]) -> Weights:
+def _weight_set(data: dict[str, Any]) -> Weights:
+    """One weight set in the format 1 layout: identity, presets and trees."""
     feature_set = data["feature_set"]
     if not isinstance(feature_set, int) or isinstance(feature_set, bool):
         raise ValueError(f"feature_set must be an integer, got {feature_set!r}")
@@ -377,9 +411,31 @@ def _parse_v1(data: dict[str, Any]) -> Weights:
     return _build(data, feature_set=feature_set, presets=presets)
 
 
+def _parse_v1(data: dict[str, Any]) -> WeightsFile:
+    return WeightsFile(shared=_weight_set(data), languages={})
+
+
+def _parse_v2(data: dict[str, Any]) -> WeightsFile:
+    entries = data["languages"]
+    if not isinstance(entries, dict) or not entries:
+        raise ValueError("`languages` must map at least one language code to a weight set")
+    languages: dict[str, Weights] = {}
+    for code, entry in entries.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"language {code!r}: a weight set must be an object")
+        key = str(code).strip().lower().replace("_", "-")
+        if not key or key in languages:
+            raise ValueError(f"language code {code!r} is empty or listed twice")
+        try:
+            languages[key] = _weight_set({**entry, "format": data["format"]})
+        except (KeyError, TypeError, AttributeError, ValueError) as e:
+            raise ValueError(f"language {code!r}: {e!r}") from e
+    return WeightsFile(shared=None, languages=languages)
+
+
 # One parser per file layout. A new layout adds an entry; existing ones stay, so files
 # already deployed keep loading and keep their behaviour.
-_PARSERS: dict[int, Callable[[dict[str, Any]], Weights]] = {1: _parse_v1}
+_PARSERS: dict[int, Callable[[dict[str, Any]], WeightsFile]] = {1: _parse_v1, 2: _parse_v2}
 
 
 class LearnedScorer:
@@ -431,14 +487,14 @@ def weights_path(weights: str | Path) -> Path:
 
 
 @lru_cache(maxsize=8)
-def _read_weights(path: Path, mtime_ns: int) -> Weights:
+def _read_weights(path: Path, mtime_ns: int) -> WeightsFile:
     # keyed on mtime so a rewritten file is read again; failures are not cached
     with path.open("rb") as f:
-        return Weights.from_dict(json.load(f))
+        return WeightsFile.from_dict(json.load(f))
 
 
-def load_weights(weights: str | Path) -> Weights:
-    """Read and validate a weights file.
+def load_weights_file(weights: str | Path) -> WeightsFile:
+    """Read and validate a weights file, with every weight set it holds.
 
     Raises:
         OSError: The file cannot be read.
@@ -452,14 +508,37 @@ def load_weights(weights: str | Path) -> Weights:
         raise ValueError(f"malformed weights file: {e!r}") from e
 
 
+def load_weights(weights: str | Path, language: str | None = None) -> Weights:
+    """Read a weights file and return the weight set that scores `language`.
+
+    A format 1 file scores every language, so `language` may be left out.
+
+    Raises:
+        OSError: The file cannot be read.
+        ValueError: The file is unusable (see `load_weights_file`), or holds no weight
+            set for `language`.
+    """
+    found = load_weights_file(weights).for_language(language)
+    if found is None:
+        raise ValueError(f"weights {str(weights)!r} hold no weight set for language {language!r}")
+    return found
+
+
 def load_scorer(
-    weights: str | Path | None, *, model: str | None = None, delay_in_frames: int | None = None
+    weights: str | Path | None,
+    *,
+    language: str | None = None,
+    model: str | None = None,
+    delay_in_frames: int | None = None,
 ) -> Scorer:
     """Return the learned scorer for `weights`, or the fallback when it cannot be used.
 
     Args:
         weights: Name of a bundled weight set, a path to a weights file, or None to
             force the fallback.
+        language: Language hint of the connection. A file with one weight set per
+            language and none for this one runs the fallback: that is how such a file
+            says which languages it was trained for, so it is not reported as an error.
         model: Server model version from the `ready` message. Weights trained for
             another version are rejected, since the probabilities they read may have
             shifted.
@@ -469,7 +548,7 @@ def load_scorer(
     if weights is None:
         return FallbackScorer()
     try:
-        loaded = load_weights(weights)
+        found = load_weights_file(weights).for_language(language)
     except (OSError, ValueError) as e:
         logger.warning(
             "Gradium scorer weights %r are unusable (%s), using the min(p2, p3) fallback",
@@ -477,6 +556,15 @@ def load_scorer(
             e,
         )
         return FallbackScorer()
+    if found is None:
+        logger.debug(
+            "Gradium scorer weights %r hold no weight set for language %r, using the "
+            "min(p2, p3) fallback",
+            str(weights),
+            language,
+        )
+        return FallbackScorer()
+    loaded = found
     if model is not None and loaded.model != model:
         logger.warning(
             "Gradium scorer weights %r were trained for model %r but the server runs %r, "

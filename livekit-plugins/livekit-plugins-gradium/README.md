@@ -232,6 +232,17 @@ To keep today's behaviour across releases, copy the file and pass its path as `w
 The file states its layout version, so a file written for this release keeps loading
 when the layout changes.
 
+One file can also carry a weight set per language (`"format": 2`): its `languages`
+object maps a language code to a weight set laid out as a single-set file, without the
+`format` field. The stream scores with the set of its `language` (`fr-CA` uses `fr`); a
+language the file has no set for runs the `min(p2, p3)` fallback and its thresholds,
+without a warning, since that is how the file says it was not trained for it. `"any"`
+uses an `any` entry when there is one. A single-set file scores every language.
+
+```json
+{"format": 2, "languages": {"fr": {"name": "...", "model": "...", "presets": {}, "sets": {}}}}
+```
+
 ### Known limits
 
 - **No answer within 300 ms.** The inactivity probabilities carry almost no information
@@ -325,7 +336,7 @@ gradium.STTv2(
 | `start_threshold` | Score that opens a turn before any word arrives (faster barge-in, more false starts on noise). `None` waits for the first word. |
 | `warmup_steps` | Steps ignored at the start of each connection. |
 | `delay_in_frames` | Model delay in 80 ms steps: transcript latency against accuracy. Changing it reconnects. The stream uses the fallback scorer if the reported delay differs from that of the selected weights. The bundled weights were trained at 10. |
-| `weights` | Name or path of the scorer weights; `None` forces the fallback scorer. |
+| `weights` | Name or path of the scorer weights, one set or one per language; `None` forces the fallback scorer. |
 
 `language` is sent to the server as given; `"any"` transcribes any language. The plugin
 keeps no list of languages or model delays: the server rejects a value it does not serve,

@@ -72,7 +72,7 @@ from .scorer import (
     Scorer,
     Weights,
     load_scorer,
-    load_weights,
+    load_weights_file,
 )
 
 SAMPLE_RATE = 24000
@@ -117,8 +117,9 @@ class _Settings:
     weights: str | Path | None = dataclasses.field(init=False)
     """The weight set to load; None asks for the fallback scorer."""
     profile: TurnProfile = dataclasses.field(init=False)
-    """The knobs for the requested scorer: the weights' own presets when the file loads,
-    the fallback's otherwise. Overrides are applied and validated."""
+    """The knobs for the requested scorer: the presets of the weight set for `language`
+    when the file loads and has one, the fallback's otherwise. Overrides are applied and
+    validated."""
     _fallback: TurnProfile = dataclasses.field(init=False)
 
     def __post_init__(self) -> None:
@@ -128,7 +129,7 @@ class _Settings:
         if weights is not None:
             try:
                 # read once per process and file version; the stream reports a bad file
-                loaded = load_weights(weights)
+                loaded = load_weights_file(weights).for_language(self.language)
             except (OSError, ValueError):
                 loaded = None
         object.__setattr__(self, "weights", weights)
@@ -448,7 +449,7 @@ class SpeechStream(stt.SpeechStream):
         self._connection_language = settings.language
         self._request_id = ""
         self._server_ready: signals.Ready | None = None
-        self._scorer_key: tuple[str | Path | None, str, int] | None = None
+        self._scorer_key: tuple[str | Path | None, str, str, int] | None = None
         self._scorer_task: asyncio.Task[None] | None = None
         # bumped by each update that needs a new connection
         self._generation = 0
@@ -512,13 +513,16 @@ class SpeechStream(stt.SpeechStream):
         await super().aclose()
 
     async def _install_scorer(self, ready: signals.Ready) -> None:
-        """Load the scorer for the server's model and delay, unless already loaded.
+        """Load the scorer for the connection's language and the server's model and
+        delay, unless already loaded.
 
         The machine's thresholds follow the scorer that actually loaded: when the
-        weights are unusable, the fallback runs with the fallback's calibrated profile.
+        weights are unusable, or hold no weight set for the language, the fallback runs
+        with the fallback's calibrated profile.
         """
         weights = self._settings.weights
-        key = (weights, ready.model, ready.delay_in_frames)
+        language = self._connection_language
+        key = (weights, language, ready.model, ready.delay_in_frames)
         if key == self._scorer_key:
             return
         scorer: Scorer = (
@@ -526,10 +530,18 @@ class SpeechStream(stt.SpeechStream):
             if weights is None
             # reads the weights file: keep it off the event loop
             else await asyncio.to_thread(
-                load_scorer, weights, model=ready.model, delay_in_frames=ready.delay_in_frames
+                load_scorer,
+                weights,
+                language=language,
+                model=ready.model,
+                delay_in_frames=ready.delay_in_frames,
             )
         )
-        if weights != self._settings.weights or ready is not self._server_ready:
+        if (
+            weights != self._settings.weights
+            or language != self._connection_language
+            or ready is not self._server_ready
+        ):
             return  # superseded by a settings update or reconnect while loading
         self._scorer_key = key
         self._machine.set_scorer(scorer)

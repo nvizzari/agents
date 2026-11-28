@@ -302,6 +302,7 @@ def preset(
     overrides: TurnOverrides | None = None,
     *,
     scorer: ScorerKind = "learned",
+    language: str | None = None,
 ) -> TurnProfile:
     """Build the profile for a named preset, with `overrides` applied on top.
 
@@ -313,12 +314,13 @@ def preset(
             "prudent" (2%).
         overrides: Knobs set on top of the preset.
         scorer: The scorer the thresholds are for.
+        language: Picks the weight set of a file with one per language.
 
     Raises:
         OSError: The weights file cannot be read.
-        ValueError: An unknown preset name or scorer kind, an unusable weights file, or
-            a combination of knobs that breaks the ordering or ranges documented on
-            `TurnProfile`.
+        ValueError: An unknown preset name or scorer kind, an unusable weights file or
+            one with no weight set for `language`, or a combination of knobs that breaks
+            the ordering or ranges documented on `TurnProfile`.
     """
     if scorer == "fallback":
         return FALLBACK_PRESETS.profile(eagerness, overrides, weights=None)
@@ -330,4 +332,4 @@ def preset(
     weights = (overrides or {}).get("weights", DEFAULT_WEIGHTS)
     if weights is None:
         raise ValueError("the learned presets belong to a weights file: `weights` is None")
-    return load_weights(weights).presets.profile(eagerness, overrides, weights=weights)
+    return load_weights(weights, language).presets.profile(eagerness, overrides, weights=weights)

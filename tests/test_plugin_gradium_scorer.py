@@ -18,6 +18,7 @@ from livekit.plugins.gradium.stt_v2.scorer import (
     Scorer,
     load_scorer,
     load_weights,
+    load_weights_file,
 )
 from livekit.plugins.gradium.stt_v2.signals import Step, Word
 
@@ -99,6 +100,18 @@ def _write(tmp_path: Path, edit: Callable[[dict[str, Any]], Any]) -> Path:
     return _text_file(tmp_path, json.dumps(data))
 
 
+def _per_language(tmp_path: Path, codes: Iterable[str]) -> Path:
+    """A format 2 file holding the bundled weight set under each of `codes`, each
+    renamed `<code>-set` so a test can tell which one scores."""
+    single = _bundled()
+    single.pop("format")
+    data = {
+        "format": 2,
+        "languages": {code: {**single, "name": f"{code}-set"} for code in codes},
+    }
+    return _text_file(tmp_path, json.dumps(data))
+
+
 def _bad_tree(data: dict[str, Any]) -> None:
     tree = data["sets"]["passive"]["trees"][0]
     tree["left"][0] = 0  # a node pointing at itself would loop forever
@@ -134,6 +147,14 @@ BAD_WEIGHTS: dict[str, Callable[[Path], tuple[str | Path, str | None]]] = {
         None,
     ),
     "cyclic tree": lambda tmp: (_write(tmp, _bad_tree), None),
+    "per-language file with no language": lambda tmp: (
+        _text_file(tmp, json.dumps({"format": 2, "languages": {}})),
+        None,
+    ),
+    "per-language file with a malformed entry": lambda tmp: (
+        _text_file(tmp, json.dumps({"format": 2, "languages": {"fr": {"name": "fr-set"}}})),
+        None,
+    ),
     "other server model": lambda tmp: ("default", "00000000@1"),
 }
 
@@ -149,6 +170,34 @@ def test_unusable_weights_fall_back_with_one_warning(
         scorer = load_scorer(weights, model=model)
     assert isinstance(scorer, FallbackScorer)
     assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+
+
+@pytest.mark.parametrize(
+    ("language", "expected"),
+    [("fr", "fr-set"), ("FR-ca", "fr-set"), ("de", "de-set"), ("en", None), ("any", None)],
+)
+def test_per_language_file_scores_listed_languages_and_falls_back_quietly_otherwise(
+    language: str, expected: str | None, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # One file can carry weights for several languages; each language is scored by its
+    # own set (a regional code by its base language). A language the file leaves out
+    # runs the fallback without a warning: leaving it out is how the file says it was
+    # not trained for it, which is no fault to report.
+    path = _per_language(tmp_path, ["fr", "de"])
+    with caplog.at_level(logging.WARNING, logger="livekit.plugins.gradium"):
+        scorer = load_scorer(path, language=language, model=_model())
+    assert not caplog.records
+    if expected is None:
+        assert isinstance(scorer, FallbackScorer)
+    else:
+        assert isinstance(scorer, LearnedScorer) and scorer.name == expected
+
+
+def test_single_set_file_scores_every_language() -> None:
+    # A format 1 file predates per-language files and must keep scoring every language
+    # the way it shipped, the language hint "any" included.
+    for language in ("en", "fr", "any", None):
+        assert load_weights("default", language) is load_weights_file("default").shared
 
 
 def test_presets_come_from_the_weights_file(tmp_path: Path) -> None:
