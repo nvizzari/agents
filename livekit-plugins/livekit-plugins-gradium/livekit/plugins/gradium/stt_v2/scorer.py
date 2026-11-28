@@ -93,6 +93,9 @@ the behaviour they shipped with:
   without its `format` field. A language with no entry runs the fallback scorer.
 """
 
+PER_LANGUAGE_FORMAT_VERSION = 2
+"""Version of the per-language layout the tools write."""
+
 DEFAULT_WEIGHTS = "default"
 """Bundled weight set used when the caller does not choose one."""
 

@@ -245,6 +245,10 @@ uses an `any` entry when there is one. A single-set file scores every language.
 {"format": 2, "languages": {"fr": {"name": "...", "model": "...", "presets": {}, "sets": {}}}}
 ```
 
+`tools/eot/train.py export-per-language` trains such a file and `train.py merge`
+assembles one from single-set files; see
+[`tools/eot/README.md`](tools/eot/README.md#per-language-weights-files).
+
 ### Known limits
 
 - **No answer within 300 ms.** The inactivity probabilities carry almost no information

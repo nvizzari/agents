@@ -182,6 +182,9 @@ these holds:
    silences) and check the fallback and the learned score on it with `train.py report`
    after adding it to `LANGUAGES`. Until then, say in the docs that the language is
    transcribed but its turn-taking numbers are unmeasured.
+4. To ship weights for some languages only, or a different set per language, write a
+   per-language file (see "Per-language weights files" below). Every language the file
+   leaves out runs the fallback.
 
 ### 5. Validation before shipping
 
@@ -245,9 +248,47 @@ Each kind of change has its own version in `stt_v2/scorer.py`:
 | New trees or presets, same layout and features | Export under a new `name`. To keep the old behaviour available, ship the new file under a new file name and leave the old one in place. |
 | A new feature | Add it to `FeatureWindow` under a new name. Files list the features they read, so older files are unaffected. |
 | An existing feature must compute differently | Add a feature set: a new `FeatureWindow` class registered under a new number in `_FEATURE_SETS`, and set `FEATURE_SET` to it. The old class stays, frozen, for the files trained on it. |
-| The file layout | Add a parser under a new number in `_PARSERS` and set `FORMAT_VERSION` to it. Existing parsers stay. |
+| The file layout | Add a parser under a new number in `_PARSERS` and set `FORMAT_VERSION` (single set) or `PER_LANGUAGE_FORMAT_VERSION` to it. Existing parsers stay. |
 
-Today there is one layout (format 1) and one feature set (1).
+Today there are two layouts, one feature set (1):
+
+- format 1: one weight set, used for every language (`default.json`);
+- format 2: one weight set per language under `languages`, each a format 1 file without
+  its `format` field. Every set must share one server model and model delay.
+
+## Per-language weights files
+
+A per-language file maps language codes to weight sets. The stream scores with the set
+of its `language` (a regional code such as `fr-CA` uses `fr`) and runs the fallback for
+a language with no set, without a warning. Train one, one set per `--entry`:
+
+```bash
+# fr trained on French turns only, de on German and Dutch
+eot livekit-plugins/livekit-plugins-gradium/tools/eot/train.py export-per-language \
+  --out path/to/weights.json --entry fr --entry de=de,nl
+```
+
+The command writes exactly the entries listed, replacing the file. Each entry carries
+the presets of the file's previous entry for its code, or the bundled default's, and its
+description names the benchmark languages it was trained on: its eot-bench numbers on
+those are in-sample, so never publish them. Or assemble a file from single-set files,
+such as the leave-one-language-out exports:
+
+```bash
+eot livekit-plugins/livekit-plugins-gradium/tools/eot/train.py merge \
+  --out path/to/weights.json fr=held_out/fr.json de=held_out/de.json
+```
+
+Calibrate each entry on turns of its own languages (`simulate.py --lang ... tune`), then
+write the result into that entry only:
+
+```bash
+eot livekit-plugins/livekit-plugins-gradium/tools/eot/train.py set-presets \
+  --weights path/to/weights.json --language fr --tuned data/sim/tune_x.json
+```
+
+Every command validates the file as the plugin reads it before writing it, and refuses
+sets recorded against different server models or delays.
 
 ## Simulator and presets
 

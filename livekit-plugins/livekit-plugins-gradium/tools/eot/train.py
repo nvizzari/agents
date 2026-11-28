@@ -6,6 +6,10 @@
     python tools/eot/train.py set-presets --weights default --tuned data/sim/tune_x.json
                                         # write calibrated presets into a weights file
     python tools/eot/train.py export-held-out --out DIR   # one file per language, for eot-bench
+    python tools/eot/train.py export-per-language --out F --entry fr --entry de=de,nl
+                                        # one file, one weight set per language
+    python tools/eot/train.py merge --out F fr=fr.json de=de.json
+                                        # one file from single-set files
 
 Features come from running `FeatureWindow` (the plugin's own code) over the recorded
 streams, so training and live scoring share one implementation. A score is read at each
@@ -54,8 +58,11 @@ from livekit.plugins.gradium.stt_v2.scorer import (  # noqa: E402
     FEATURE_SET,
     FEATURES,
     FORMAT_VERSION,
+    PER_LANGUAGE_FORMAT_VERSION,
     FeatureWindow,
+    WeightsFile,
     load_weights,
+    load_weights_file,
     weights_path,
 )
 from livekit.plugins.gradium.stt_v2.signals import Step, Word  # noqa: E402
@@ -504,20 +511,22 @@ def training_meta(langs: list[str], modes: list[str], df: pd.DataFrame) -> dict[
     }
 
 
-def carried_presets(path: Path) -> dict[str, Any]:
-    """Presets for weights about to be written at `path`.
+def carried_presets(path: Path, language: str | None = None) -> dict[str, Any]:
+    """Presets for weights about to be written at `path` (its `language` entry, for a
+    per-language file).
 
     Thresholds can only be calibrated once the trees exist, so a fresh export carries the
     presets of the file it replaces, or of the bundled default when there is none. They
     are stale until `simulate.py tune` has run on the new trees and `set-presets` has
     written the result.
     """
+    where = path.name if language is None else f"{path.name} [{language}]"
     try:
-        presets = load_weights(path).presets
-        origin = f"carried over from the previous {path.name}"
+        presets = load_weights(path, language).presets
+        origin = f"carried over from the previous {where}"
     except (OSError, ValueError):
         presets, origin = load_weights("default").presets, "copied from the bundled default"
-    print(f"{path.name}: presets are {origin}; re-calibrate, then run `set-presets`")
+    print(f"{where}: presets are {origin}; re-calibrate, then run `set-presets`")
     return presets.to_dict()
 
 
@@ -582,9 +591,40 @@ def recorded_server(langs: list[str], modes: list[str]) -> dict[str, Any]:
 
 
 def save(spec: dict[str, Any], path: Path) -> None:
+    """Validate `spec` as the plugin reads it, then write it."""
+    WeightsFile.from_dict(spec)  # raises on anything the plugin would refuse
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(spec, separators=(",", ":")) + "\n")
     print(f"wrote {path} ({path.stat().st_size // 1024} KiB)")
+
+
+def per_language_spec(entries: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """A per-language weights file from single-set specs, keyed by language code.
+
+    Every set must share one server model and model delay: a stream picks a set by its
+    language, and the server it connects to runs one model.
+
+    Raises:
+        SystemExit: No entry, a code listed twice, or sets for different servers.
+    """
+    if not entries:
+        raise SystemExit("a per-language file needs at least one language")
+    codes = [code.strip().lower().replace("_", "-") for code in entries]
+    if len(set(codes)) != len(codes):
+        raise SystemExit(f"language codes listed twice: {sorted(entries)}")
+    servers = {(spec["model"], spec["delay_in_frames"]) for spec in entries.values()}
+    if len(servers) != 1:
+        raise SystemExit(f"sets come from several (model, delay_in_frames): {sorted(servers)}")
+    languages = {
+        code: {k: v for k, v in spec.items() if k != "format"}
+        for code, spec in zip(codes, entries.values(), strict=True)
+    }
+    return {"format": PER_LANGUAGE_FORMAT_VERSION, "languages": languages}
+
+
+def _in_sample_note(langs: list[str]) -> str:
+    seen = sorted(set(langs) & set(LANGUAGES))
+    return f" Its eot-bench numbers are not held out on {', '.join(seen)}." if seen else ""
 
 
 def cmd_policy(args: argparse.Namespace) -> None:
@@ -688,15 +728,66 @@ def cmd_export_held_out(args: argparse.Namespace) -> None:
         save(spec, out_dir / f"{lang}.json")
 
 
+def cmd_export_per_language(args: argparse.Namespace) -> None:
+    """One weights file holding a weight set per language.
+
+    `--entry CODE` trains the set for CODE on CODE's own turns; `--entry CODE=L1,L2`
+    trains it on the listed languages. A language with no entry runs the plugin's
+    fallback. Presets are carried over from the file's previous entry for the code, or
+    from the bundled default: re-calibrate each entry, then `set-presets --language`.
+    """
+    out = Path(args.out)
+    entries: dict[str, dict[str, Any]] = {}
+    for item in args.entry:
+        code, _, trained_on = item.partition("=")
+        langs = trained_on.split(",") if trained_on else [code]
+        unknown = sorted(set(langs) - set(LANGUAGES))
+        if unknown:
+            raise SystemExit(f"--entry {item}: no recordings for {unknown}")
+        entries[code] = write_weights(
+            f"gradium-eot-{code}-v1",
+            f"Learned end-of-turn score for {code!r}, trained on {', '.join(langs)} of "
+            "eot-bench validation." + _in_sample_note(langs),
+            langs,
+            args,
+            with_flush=True,
+            presets=carried_presets(out, code),
+        )["spec"]
+    save(per_language_spec(entries), out)
+
+
+def cmd_merge(args: argparse.Namespace) -> None:
+    """One per-language weights file from single-set files: `CODE=PATH` per language."""
+    entries: dict[str, dict[str, Any]] = {}
+    for item in args.entries:
+        code, sep, path = item.partition("=")
+        if not sep or not code or not path:
+            raise SystemExit(f"expected CODE=PATH, got {item!r}")
+        if load_weights_file(path).shared is None:
+            raise SystemExit(f"{path}: already a per-language file")
+        entries[code] = json.loads(weights_path(path).read_text())
+    save(per_language_spec(entries), Path(args.out))
+
+
 def cmd_set_presets(args: argparse.Namespace) -> None:
-    """Write calibrated presets into a weights file.
+    """Write calibrated presets into a weights file (one entry of a per-language file).
 
     Each `--tuned` file is an output of `simulate.py tune`: eagerness -> {"profile": ...}.
     Levels absent from every file keep the presets the weights file already has.
     """
     path = weights_path(args.weights)
-    spec = json.loads(path.read_text())
-    current = load_weights(path)
+    root = json.loads(path.read_text())
+    if load_weights_file(path).shared is None:
+        if args.language is None:
+            raise SystemExit(f"{path} holds one weight set per language: pass --language")
+        spec = root["languages"].get(args.language)
+        if spec is None:
+            raise SystemExit(f"{path} has no weight set for {args.language!r}")
+    elif args.language is not None:
+        raise SystemExit(f"{path} holds one weight set for every language: drop --language")
+    else:
+        spec = root
+    current = load_weights(path, args.language)
     knobs = current.presets.to_dict()
     for tuned_path in args.tuned:
         for level, entry in json.loads(Path(tuned_path).read_text()).items():
@@ -720,7 +811,7 @@ def cmd_set_presets(args: argparse.Namespace) -> None:
     table = PresetTable.from_dict(knobs, delay_in_frames=current.delay_in_frames)
     sets = spec.pop("sets")
     spec.update(presets=table.to_dict(), sets=sets)
-    save(spec, path)
+    save(root, path)
 
 
 def cmd_timing(args: argparse.Namespace) -> None:
@@ -808,6 +899,21 @@ def main() -> None:
     presets = sub.add_parser("set-presets")
     presets.add_argument("--weights", required=True, help="bundled name or path to a weights file")
     presets.add_argument("--tuned", nargs="+", required=True, help="`simulate.py tune` outputs")
+    presets.add_argument("--language", help="the entry to write, in a per-language file")
+    per_lang = sub.add_parser("export-per-language")
+    per_lang.add_argument(
+        "--out", required=True, help="weights file to write, with exactly the entries listed"
+    )
+    per_lang.add_argument(
+        "--entry",
+        action="append",
+        required=True,
+        metavar="CODE[=LANG,...]",
+        help="a weight set for CODE, trained on CODE or the listed languages; repeatable",
+    )
+    merge = sub.add_parser("merge")
+    merge.add_argument("--out", required=True, help="path of the weights file to write")
+    merge.add_argument("entries", nargs="+", metavar="CODE=PATH", help="single-set files")
     sub.add_parser("timing")
     sim = sub.add_parser("policy-sim")
     sim.add_argument("--lang", nargs="+", choices=LANGUAGES)
@@ -823,6 +929,8 @@ def main() -> None:
         "export": cmd_export,
         "export-held-out": cmd_export_held_out,
         "set-presets": cmd_set_presets,
+        "export-per-language": cmd_export_per_language,
+        "merge": cmd_merge,
         "policy-sim": cmd_policy_sim,
         "timing": cmd_timing,
     }[args.cmd](args)
