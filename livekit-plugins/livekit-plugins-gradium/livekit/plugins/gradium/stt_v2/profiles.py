@@ -256,8 +256,10 @@ def _table(
 
 
 # The `min(p2, p3)` fallback, calibrated like the learned presets (which live in their
-# weights file, written by `tools/eot/train.py set-presets`) with preflight off. It
-# runs when the weights are missing or were trained for another server model or delay.
+# weights file, written by `tools/eot/train.py set-presets`) with preflight off and no
+# `min_silence`, on 1,556 passive turns in de, es, fr and ja (`simulate.py tune --joint`).
+# It runs when the weights are missing, hold no set for the language, or were trained
+# for another server model or delay.
 # Preflight stays off: there is no post-flush model for this score, and a flush raises
 # every later step.
 FALLBACK_PRESETS = _table(
@@ -281,7 +283,7 @@ FALLBACK_PRESETS = _table(
     },
     {
         "responsive": {
-            "pause_threshold": 0.2,
+            "pause_threshold": 0.15,
             "resume_threshold": 0.08,
             "max_silence": 0.64,
             "commit_threshold": 0.4,
@@ -289,17 +291,17 @@ FALLBACK_PRESETS = _table(
         },
         "balanced": {
             "pause_threshold": 0.3,
-            "resume_threshold": 0.1,
-            "max_silence": 1.68,
-            "commit_threshold": 0.54,
-            "eager_threshold": 0.54,
+            "resume_threshold": 0.08,
+            "max_silence": 1.12,
+            "commit_threshold": 0.6,
+            "eager_threshold": 0.6,
         },
         "prudent": {
             "pause_threshold": 0.3,
             "resume_threshold": 0.1,
-            "max_silence": 1.76,
-            "commit_threshold": 0.8,
-            "eager_threshold": 0.8,
+            "max_silence": 1.28,
+            "commit_threshold": 0.88,
+            "eager_threshold": 0.88,
         },
     },
     delay_in_frames=10,

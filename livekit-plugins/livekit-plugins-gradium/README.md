@@ -216,12 +216,14 @@ message, or the file cannot be read, the stream logs a warning and uses `min(p2,
 
 | Preset | Hold cut-offs | Cut-offs incl. speech | Decision, mean / p50 / p90 |
 |---|---|---|---|
-| `responsive` | 9.3% | 22.1% | 738 / 608 / 1,168 ms |
-| `balanced` | 5.4% | 13.0% | 969 / 864 / 1,440 ms |
-| `prudent` | 2.1% | 4.6% | 1,686 / 1,840 / 2,400 ms |
+| `responsive` | 10.0% | 23.4% | 732 / 600 / 1,161 ms |
+| `balanced` | 5.4% | 12.2% | 957 / 896 / 1,552 ms |
+| `prudent` | 1.9% | 4.5% | 1,736 / 1,728 / 2,320 ms |
 
 (All 2,288 English turns.) With preflight off on the same turns, the learned presets
-decide in 678, 927 and 1,388 ms at similar cut-off rates: the fallback costs 40 to 300 ms. `weights=None` forces it. To re-train the weights for a new server
+decide in 778, 1,005 and 1,388 ms while cutting 7.1%, 4.3% and 2.9% of holds: the
+presets were re-calibrated on a small sample (325 turns each) and are not yet at their
+budgets on English. `weights=None` forces the fallback. To re-train the weights for a new server
 model or a new language, follow the runbook in
 [`tools/eot/README.md`](tools/eot/README.md#re-computing-the-scorer-weights-runbook).
 
