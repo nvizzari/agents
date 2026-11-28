@@ -325,7 +325,7 @@ gradium.STTv2(
 | Knob | Effect |
 |---|---|
 | `commit_threshold` | Score that ends the turn. Lower: faster, more cut-offs. |
-| `min_silence` | Silence, from `PAUSED` entry, before the score may end the turn or start a preflight. |
+| `min_silence` | Silence, from `PAUSED` entry, before the score may end the turn or start a preflight (and its flush). Not calibrated: 0 in every preset. |
 | `max_silence` | Silence, from `PAUSED` entry, after which the turn ends whatever the score. |
 | `confirm_steps` | Consecutive steps at or above `commit_threshold` needed to commit. |
 | `pause_threshold`, `resume_threshold` | Hysteresis between `SPEAKING` and `PAUSED`. |

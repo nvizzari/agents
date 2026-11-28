@@ -746,13 +746,13 @@ def calibrate(
 JOINT_GRID: dict[str, list[Any]] = {
     "commit_threshold": [0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.93, 0.96, 0.98, 0.99],
     "max_silence": [0.8, 1.04, 1.28, 1.52, 1.76, 2.0, 2.4, 2.8, 3.2, 3.6],
-    "min_silence": [0.0, 0.16, 0.32, 0.56],
 }
+# `min_silence` is in neither grid: presets leave it at `DEFAULT_MIN_SILENCE`, so the
+# thresholds are calibrated for no wait.
 TUNE_GRID: dict[str, list[Any]] = {
     # the learned score saturates near 1 inside speech, so the top of the range is fine
     "commit_threshold": [round(x, 2) for x in np.arange(0.30, 0.97, 0.02)]
     + [0.97, 0.98, 0.985, 0.99, 0.995, 0.998],
-    "min_silence": [round(x, 2) for x in np.arange(0.0, 1.21, 0.08)],
     "max_silence": [round(x, 2) for x in np.arange(0.64, 4.01, 0.16)],
     "pause_threshold": [0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6],
     "resume_threshold": [0.02, 0.05, 0.08, 0.1, 0.15, 0.2],

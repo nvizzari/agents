@@ -7,6 +7,9 @@ presets calibrated for it (`PresetTable`, read by `scorer.load_weights`), and th
 
     profile = preset("balanced", {"max_silence": 2.5})
 
+`min_silence` is the exception: it is not calibrated, every preset leaves it at
+`DEFAULT_MIN_SILENCE` (no wait), and only an override sets it.
+
 There is no noise setting. A `noisy` variant was calibrated on noise-mixed replays and
 did no better than the next stricter eagerness, so in noise, step down one eagerness
 level.
@@ -26,6 +29,11 @@ from typing import Any, Literal, TypedDict, get_args
 
 Eagerness = Literal["responsive", "balanced", "prudent"]
 ScorerKind = Literal["learned", "fallback"]
+
+DEFAULT_MIN_SILENCE = 0.0
+"""`min_silence` of every preset: a flush or commit may follow the pause at once, when the
+score allows. A wait lowers cut-offs only by delaying every turn end by the same amount,
+which a stricter threshold does at a lower latency cost."""
 """Which scorer a profile's thresholds were calibrated for. The two scores live on
 different scales (the learned score rises earlier and higher in a pause), so a threshold
 that suits one is wrong for the other."""
@@ -49,7 +57,8 @@ class TurnProfile:
     """Score needed to end the turn: post-flush in `EAGER`, passive in `PAUSED` when no
     eager entry is allowed. Lower: faster, more cut-offs."""
     min_silence: float
-    """Silence, counted from entry to `PAUSED`, required before `EAGER` or a commit."""
+    """Silence, counted from entry to `PAUSED`, required before `EAGER` (and its flush) or
+    a commit. Not part of any preset: `DEFAULT_MIN_SILENCE` unless overridden."""
     max_silence: float
     """Silence, counted from entry to `PAUSED`, after which the turn ends regardless of
     score."""
@@ -147,10 +156,12 @@ class TurnOverrides(TypedDict, total=False):
 
 
 # Knobs a preset table sets. `weights` names the file the table comes from and
-# `delay_in_frames` is the delay that file was trained at, so neither is a free choice.
+# `delay_in_frames` is the delay that file was trained at, so neither is a free choice;
+# `min_silence` is the user's, `DEFAULT_MIN_SILENCE` unless overridden.
 _PRESET_KNOBS = frozenset(f.name for f in dataclasses.fields(TurnProfile)) - {
     "weights",
     "delay_in_frames",
+    "min_silence",
 }
 
 
@@ -163,8 +174,8 @@ class PresetTable:
     """
 
     knobs: Mapping[str, Mapping[str, Any]]
-    """Eagerness level -> every knob of `TurnProfile` but `weights` and
-    `delay_in_frames`."""
+    """Eagerness level -> every knob of `TurnProfile` but `weights`, `delay_in_frames`
+    and `min_silence`."""
     delay_in_frames: int
     """Model delay the table was calibrated at."""
 
@@ -204,6 +215,7 @@ class PresetTable:
             raise ValueError(f"unknown eagerness {eagerness!r}, expected one of {list(self.knobs)}")
         knobs: dict[str, Any] = {
             **self.knobs[eagerness],
+            "min_silence": DEFAULT_MIN_SILENCE,
             "delay_in_frames": self.delay_in_frames,
             "weights": weights,
         }
@@ -271,7 +283,6 @@ FALLBACK_PRESETS = _table(
         "responsive": {
             "pause_threshold": 0.2,
             "resume_threshold": 0.08,
-            "min_silence": 0.0,
             "max_silence": 0.64,
             "commit_threshold": 0.4,
             "eager_threshold": 0.4,
@@ -279,7 +290,6 @@ FALLBACK_PRESETS = _table(
         "balanced": {
             "pause_threshold": 0.3,
             "resume_threshold": 0.1,
-            "min_silence": 0.2,
             "max_silence": 1.68,
             "commit_threshold": 0.54,
             "eager_threshold": 0.54,
@@ -287,7 +297,6 @@ FALLBACK_PRESETS = _table(
         "prudent": {
             "pause_threshold": 0.3,
             "resume_threshold": 0.1,
-            "min_silence": 0.16,
             "max_silence": 1.76,
             "commit_threshold": 0.8,
             "eager_threshold": 0.8,

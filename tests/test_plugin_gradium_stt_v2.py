@@ -437,6 +437,25 @@ def test_every_preset_is_valid_and_overrides_are_validated() -> None:
         preset("balanced", overrides={"no_such_knob": 1})  # type: ignore[typeddict-unknown-key]
 
 
+@pytest.mark.parametrize("min_silence", [None, 0.32])
+def test_flush_waits_only_for_the_min_silence_the_user_sets(min_silence: float | None) -> None:
+    # No preset waits between the start of a pause and its flush: the flush goes out on
+    # the first step whose score allows it, so the latency is the scorer's own. A user
+    # who wants a wait sets `min_silence`, under any preset and scorer, and the flush
+    # then waits exactly that long.
+    overrides: Any = {} if min_silence is None else {"min_silence": min_silence}
+    expected = 0.0 if min_silence is None else min_silence
+    for kind in ("learned", "fallback"):
+        for eagerness in ("responsive", "balanced", "prudent"):
+            assert preset(eagerness, overrides, scorer=kind).min_silence == expected  # type: ignore[arg-type]
+
+    d = Driver(min_silence=expected).speak("a").steps(HOLD)
+    paused_at = d.t
+    while not d.of(m.SendFlush):
+        d.steps(LIKELY)
+    assert d.t - paused_at == pytest.approx(max(expected, signals.STEP_DURATION))
+
+
 # ---------------------------------------------------------------------------
 # stream helpers
 

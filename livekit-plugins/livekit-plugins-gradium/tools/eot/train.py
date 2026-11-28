@@ -46,7 +46,10 @@ from sklearn.ensemble import HistGradientBoostingClassifier  # noqa: E402
 from sklearn.metrics import roc_auc_score  # noqa: E402
 from sklearn.model_selection import GroupKFold  # noqa: E402
 
-from livekit.plugins.gradium.stt_v2.profiles import PresetTable  # noqa: E402
+from livekit.plugins.gradium.stt_v2.profiles import (  # noqa: E402
+    DEFAULT_MIN_SILENCE as PRESET_MIN_SILENCE,
+    PresetTable,
+)
 from livekit.plugins.gradium.stt_v2.scorer import (  # noqa: E402
     FEATURE_SET,
     FEATURES,
@@ -705,6 +708,12 @@ def cmd_set_presets(args: argparse.Namespace) -> None:
                     f"were trained at {current.delay_in_frames}"
                 )
             profile.pop("weights")
+            min_silence = profile.pop("min_silence")
+            if min_silence != PRESET_MIN_SILENCE:
+                raise SystemExit(
+                    f"{tuned_path}: {level} was tuned with min_silence={min_silence}; presets "
+                    f"are calibrated at {PRESET_MIN_SILENCE}, the user's override sets it"
+                )
             knobs[level] = profile
             print(f"{level}: from {tuned_path}")
     # validates levels, knob names, ranges and ordering
