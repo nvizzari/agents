@@ -128,9 +128,22 @@ unless you want that floor.
 ### Presets
 
 `eagerness` picks how much false cut-off risk buys latency: `"responsive"`, `"balanced"`
-(the default) or `"prudent"`, calibrated for 10%, 5% and 2% false cut-offs. Measured on
-English, which the scorer and the calibration never saw (production Gradium, model
-`933b5345@150`), with preflight on as shipped:
+(the default) or `"prudent"`, calibrated for 10%, 5% and 2% false cut-offs. The scorer
+never saw English, but English is not fully held out from the presets: the quick
+non-English re-calibration left `balanced` committing at 0.96, which on English missed
+15% of turn ends within 1.5 s, and its `commit_threshold` was then set to 0.93 from 240
+English eot-bench rows. On those rows, in eot-bench terms (pauses of 0.2 to 5 s, mean
+latency at the 5% budget), `balanced` goes from 3.3% of pauses cut and 1,065 ms to 4.4%
+and 849 ms. Those two figures replay the scores recorded at 0.96; a live run at 0.90
+matched its replay within 0.5 points and 25 ms, and ended no more turns while the user
+was talking (5 against 7). eot-bench counts audio time and pauses the audio while a flush
+is unanswered, so it leaves out the flush round trip (about 310 ms); pushed at real-time
+pacing through `STTv2.stream()`, the same rows at 0.96 came out 110 ms slower at the 5%
+budget.
+
+The table below predates both re-calibrations and has not been re-measured. It was
+measured on English (production Gradium, model `933b5345@150`), with preflight on as
+shipped:
 
 | Preset | Hold cut-offs | Cut-offs incl. speech | Turns cut off | Decision, mean / p50 / p90 | `END_OF_SPEECH`, mean / p50 / p90 | Wasted preflights per turn |
 |---|---|---|---|---|---|---|
@@ -221,9 +234,9 @@ message, or the file cannot be read, the stream logs a warning and uses `min(p2,
 | `prudent` | 1.9% | 4.5% | 1,736 / 1,728 / 2,320 ms |
 
 (All 2,288 English turns.) With preflight off on the same turns, the learned presets
-decide in 778, 1,005 and 1,388 ms while cutting 7.1%, 4.3% and 2.9% of holds: the
-presets were re-calibrated on a small sample (325 turns each) and are not yet at their
-budgets on English. `weights=None` forces the fallback. To re-train the weights for a new server
+as re-calibrated on a small non-English sample (325 turns each), before `balanced` was
+set to 0.93, decided in 778, 1,005 and 1,388 ms while cutting 7.1%, 4.3% and 2.9% of
+holds. `weights=None` forces the fallback. To re-train the weights for a new server
 model or a new language, follow the runbook in
 [`tools/eot/README.md`](tools/eot/README.md#re-computing-the-scorer-weights-runbook).
 
