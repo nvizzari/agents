@@ -1,7 +1,7 @@
 """Tests for `STTv2`: its turn state machine, presets and websocket stream.
 
-Machine tests drive `TurnMachine` directly with scripted scores (the fake scorer returns
-the first horizon probability as the score). Stream tests run the real stream against a
+Machine and predictor tests drive `TurnMachine` and `EndOfTurnPredictor` directly with
+scripted scores (the fake scorer returns the first horizon probability as the score). Stream tests run the real stream against a
 scripted fake Gradium server.
 """
 
@@ -22,7 +22,7 @@ import pytest
 from livekit import rtc
 from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError
 from livekit.agents.stt import SpeechEvent, SpeechEventType
-from livekit.plugins.gradium.stt_v2 import machine as m, signals
+from livekit.plugins.gradium.stt_v2 import machine as m, predictor as p, signals
 from livekit.plugins.gradium.stt_v2.profiles import TurnProfile, preset
 
 pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
@@ -160,6 +160,48 @@ class Driver:
 def _until_eager(d: Driver) -> Driver:
     """Pause long enough at an eager score to enter EAGER under PROFILE."""
     return d.steps(HOLD).seconds(LIKELY, PROFILE.min_silence)
+
+
+# ---------------------------------------------------------------------------
+# predictor, driven on its own as the eot-bench adapter can
+
+
+def test_predictor_ends_the_turn_at_the_deciding_step() -> None:
+    # eot-bench reports the decision time: the predictor must stamp the end of turn with
+    # the step that decides it, without waiting for the flush reply the machine needs to
+    # emit the transcript, and must not take it back once made. Flushes reach the scorer
+    # only through the caller, who sends them; the predictor never assumes one was sent.
+    scorer = FakeScorer()
+    predictor = p.EndOfTurnPredictor(PROFILE, scorer)
+    decisions: list[p.Decision | None] = []
+    t = 0.0
+
+    def step(score: float) -> None:
+        nonlocal t
+        t = round(t + signals.STEP_DURATION, 6)
+        decisions.append(predictor.on_step(signals.Step(t, (score,) * 4)))
+
+    step(SPEECH)
+    step(SPEECH)
+    decisions.append(predictor.on_word(signals.Word("hi", 0.1)))
+    step(HOLD)
+    step(LIKELY)
+    step(LIKELY)
+    assert scorer.flushes == 0
+    predictor.on_flush_sent()
+    step(END)
+    step(SPEECH)
+
+    assert [d for d in decisions if d is not None] == [
+        p.TurnStarted(0.1),
+        p.Paused(0.24),
+        p.Eager(0.4),
+        p.EndOfTurn(0.48),
+    ]
+    assert predictor.state is p.TurnState.COMMITTED
+    assert scorer.flushes == 1
+    predictor.on_turn_closed()
+    assert predictor.state is p.TurnState.IDLE
 
 
 # ---------------------------------------------------------------------------

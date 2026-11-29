@@ -290,9 +290,12 @@ and a real-time end-to-end check (`live_check.py`).
 
 Every 80 ms the server sends a step: the probability that the speaker stays silent for
 the next 0.5, 1, 2 and 3 seconds. A scorer turns each step into one end-of-turn score, and
-a state machine (`stt_v2/machine.py`) acts on the score. The machine's only clock is
-the audio time carried by the steps, so a replay of the same stream takes the same
-decisions.
+a state machine acts on the score. The machine has two layers:
+`stt_v2/predictor.py` (`EndOfTurnPredictor`) decides when a turn pauses, probably ends
+and ends, from the steps and words alone; `stt_v2/machine.py` (`TurnMachine`) turns those
+decisions into transcripts and the flushes that recover the words held by the model
+delay. The only clock is the audio time carried by the steps, so a replay of the same
+stream takes the same decisions.
 
 ```mermaid
 stateDiagram-v2
