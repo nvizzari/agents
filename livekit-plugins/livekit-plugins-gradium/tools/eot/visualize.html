@@ -1,0 +1,529 @@
+<!doctype html>
+<!-- Template of visualize.py: the turns are injected at the TURNS marker below. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gradium STTv2 turn viewer</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f7; --surface: #fcfcfb; --ink: #0b0b0b; --ink-2: #52514e; --muted: #898781;
+  --grid: #e1e0d9; --axis: #c3c2b7; --border: rgba(11,11,11,0.10);
+  --silence: rgba(82,81,78,0.10); --eot-silence: rgba(82,81,78,0.20);
+  --wave: #52514e; --state: #2a78d6;
+  --h0: #86b6ef; --h1: #3987e5; --h2: #1c5cab; --h3: #0d366b;
+  --fused: #2a78d6; --acoustic: #eb6834; --semantic: #1baf7a;
+  --commit: #e34948; --preflight: #6250d6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #0d0d0d; --surface: #1a1a19; --ink: #f0efec; --ink-2: #c3c2b7; --muted: #898781;
+    --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10);
+    --silence: rgba(195,194,183,0.10); --eot-silence: rgba(195,194,183,0.22);
+    --wave: #c3c2b7; --state: #3987e5;
+    --h0: #b7d3f6; --h1: #6da7ec; --h2: #2a78d6; --h3: #184f95;
+    --fused: #3987e5; --acoustic: #d95926; --semantic: #199e70;
+    --commit: #e66767; --preflight: #9085e9;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; padding: 20px 24px 40px; background: var(--page); color: var(--ink);
+  font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+h1 { font-size: 17px; margin: 0 0 2px; font-weight: 600; }
+.meta, .note { color: var(--ink-2); margin: 0; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 14px 0 10px; }
+select, button { font: inherit; color: var(--ink); background: var(--surface);
+  border: 1px solid var(--axis); border-radius: 6px; padding: 5px 10px; }
+select { max-width: min(100%, 560px); }
+button { cursor: pointer; }
+button:hover { border-color: var(--muted); }
+button:disabled { color: var(--muted); cursor: default; }
+.hint { color: var(--muted); margin-left: auto; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+  padding: 12px 14px; margin-bottom: 12px; }
+.summary { margin: 0 0 4px; font-weight: 600; }
+.chart { position: relative; padding: 6px 8px 4px; }
+svg { display: block; width: 100%; user-select: none; -webkit-user-select: none; touch-action: none; }
+svg text { font: 11px system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink-2); }
+svg text.title { font-weight: 600; fill: var(--ink); font-size: 12px; }
+svg text.muted { fill: var(--muted); }
+svg text.word { fill: var(--ink); }
+.tip { position: absolute; pointer-events: none; background: var(--surface); color: var(--ink);
+  border: 1px solid var(--axis); border-radius: 8px; padding: 8px 10px; font-size: 12px;
+  box-shadow: 0 4px 14px rgba(0,0,0,0.14); min-width: 190px; z-index: 2; }
+.tip h4 { margin: 0 0 4px; font-size: 12px; }
+.tip table { border-collapse: collapse; width: 100%; }
+.tip td { padding: 1px 0; }
+.tip td.v { text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; padding-left: 14px; }
+.tip td.k { color: var(--ink-2); }
+.key { display: inline-block; width: 12px; height: 0; border-top: 2px solid; vertical-align: middle; margin-right: 6px; }
+.tip .sep td { border-top: 1px solid var(--grid); padding-top: 3px; }
+details summary { cursor: pointer; font-weight: 600; }
+table.log { border-collapse: collapse; margin-top: 8px; font-variant-numeric: tabular-nums; }
+table.log th { text-align: left; color: var(--ink-2); font-weight: 500; }
+table.log th, table.log td { padding: 2px 18px 2px 0; vertical-align: top; }
+table.log td.t { text-align: right; }
+dl.profile { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 6px 0 0; }
+dl.profile div { display: flex; gap: 6px; }
+dl.profile dt { color: var(--ink-2); }
+dl.profile dd { margin: 0; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<h1>Gradium STTv2 turn viewer</h1>
+<p class="meta" id="meta"></p>
+<div class="controls">
+  <button id="prev" title="Previous turn">&larr;</button>
+  <select id="turn" aria-label="Turn"></select>
+  <button id="next" title="Next turn">&rarr;</button>
+  <button id="play">Play</button>
+  <button id="reset" disabled>Reset zoom</button>
+  <span class="hint">Drag to zoom &middot; click to move the playhead &middot; double-click to reset</span>
+</div>
+<div class="card">
+  <p class="summary" id="summary"></p>
+  <p class="note" id="exactness"></p>
+</div>
+<div class="card chart" id="chart"><svg id="svg" role="img"></svg><div class="tip" id="tip" hidden></div></div>
+<div class="card">
+  <details id="logbox"><summary>Event log</summary><table class="log" id="log"></table></details>
+</div>
+<div class="card">
+  <details><summary>Profile</summary><dl class="profile" id="profile"></dl></details>
+</div>
+<audio id="audio" preload="auto"></audio>
+
+<script id="data" type="application/json">/*TURNS*/null</script>
+<script>
+"use strict";
+const DATA = JSON.parse(document.getElementById("data").textContent);
+const NS = "http://www.w3.org/2000/svg";
+const $ = (id) => document.getElementById(id);
+const STATES = ["committed", "eager", "paused", "speaking", "idle"];  // top to bottom
+const HORIZONS = ["0.5 s", "1 s", "2 s", "3 s"];
+const ACOUSTIC = DATA && DATA.scorer === "acoustic";
+// the score lines, most important last so it is drawn on top
+const SCORES = !DATA ? [] : ACOUSTIC
+  ? [{ key: "semantic", label: "Semantic (Gradium only)", color: "var(--semantic)", width: 1.5 },
+     { key: "acoustic", label: "Acoustic", color: "var(--acoustic)", width: 1.5 },
+     { key: "fused", label: "Fused (read by the predictor)", color: "var(--fused)", width: 2 }]
+  : [{ key: "fused", color: "var(--fused)", width: 2,
+       label: DATA.scorer === "fallback" ? "Score: min(2 s, 3 s) fallback" : "Score: semantic (Gradium only)" }];
+// in drawing priority: events at the same time share one line, drawn as the first of them
+const EVENTS = {
+  commit: { label: "end of turn predicted", color: "var(--commit)", dash: "", width: 2 },
+  actual: { label: "actual end of turn", color: "var(--ink)", dash: "", width: 1.5 },
+  preflight: { label: "preflight", color: "var(--preflight)", dash: "5 3", width: 1.5 },
+  end_of_speech: { label: "end of speech", color: "var(--muted)", dash: "6 2 2 2", width: 1 },
+  start_of_speech: { label: "start of speech", color: "var(--muted)", dash: "6 2 2 2", width: 1 },
+  flush: { label: "flush", color: "var(--muted)", dash: "2 3", width: 1 },
+};
+const EVENT_ORDER = Object.keys(EVENTS);
+const M = { left: 76, right: 96 };
+// vertical layout: [top, height] of each band, in px
+const L = { events: [0, 86], audio: [106, 96], words: [204, 18], state: [252, 90], horizons: [372, 104],
+            scores: [506, 124], axis: [636, 22] };
+const HEIGHT = 662;
+const EVENT_ROWS = 6;
+const PANELS = [L.audio, L.state, L.horizons, L.scores];
+
+let turn = null, domain = [0, 1], width = 800, hover = null, drag = null;
+const svg = $("svg"), tip = $("tip"), audio = $("audio");
+
+function el(name, attrs, text) {
+  const e = document.createElementNS(NS, name);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text !== undefined) e.textContent = text;   // labels are data: never markup
+  return e;
+}
+const x = (t) => M.left + (t - domain[0]) / (domain[1] - domain[0]) * (width - M.left - M.right);
+const tOf = (px) => domain[0] + (px - M.left) / (width - M.left - M.right) * (domain[1] - domain[0]);
+const yIn = (band, v) => band[0] + band[1] - v * band[1];   // v in 0..1
+const fmt = (v) => v == null ? "–" : v.toFixed(2);
+const sec = (t) => t.toFixed(2) + " s";
+
+// The acoustic score in effect at each step: from the step after the audio it scored,
+// until the step that contains the end of that silence (as `FeatureWindow` applies it).
+function acousticAt(t) {
+  const tol = 0.004;
+  let cur = null;
+  for (const [when, score] of turn.acoustic || []) {
+    if (score != null ? t > when + tol : t >= when - tol) cur = score; else break;
+  }
+  return cur;
+}
+
+function eventsOf(tn) {
+  const out = [];
+  for (const s of tn.spans) if (s.label === "eot") out.push({ t: s.start, kind: "actual" });
+  // from the replay, not the state changes: a commit and the end of the turn can share a step
+  for (const t of tn.commits) out.push({ t, kind: "commit" });
+  for (const a of tn.actions) if (EVENTS[a.kind]) out.push({ t: a.t, kind: a.kind });
+  out.sort((a, b) => a.t - b.t || EVENT_ORDER.indexOf(a.kind) - EVENT_ORDER.indexOf(b.kind));
+  // one mark per instant: a commit and its end of speech, an eager entry and its flush
+  const marks = [];
+  for (const e of out) {
+    const last = marks[marks.length - 1];
+    if (last && Math.abs(last.t - e.t) < 1e-6) { if (!last.kinds.includes(e.kind)) last.kinds.push(e.kind); }
+    else marks.push({ t: e.t, kinds: [e.kind] });
+  }
+  return marks;
+}
+
+function stateSegments(tn) {
+  const segs = [];
+  let from = 0, state = "idle";
+  for (const tr of tn.transitions) {
+    segs.push({ from, to: tr.t, state });
+    from = tr.t; state = tr.to;
+  }
+  segs.push({ from, to: tn.duration, state });
+  return segs;
+}
+
+function linePath(ts, vs, band) {
+  let d = "", pen = false;
+  for (let i = 0; i < ts.length; i++) {
+    if (vs[i] == null) { pen = false; continue; }
+    d += (pen ? "L" : "M") + x(ts[i]).toFixed(1) + " " + yIn(band, vs[i]).toFixed(1);
+    pen = true;
+  }
+  return d;
+}
+
+function panel(g, band, title, legend) {
+  g.append(el("rect", { x: M.left, y: band[0], width: width - M.left - M.right, height: band[1],
+    fill: "none", stroke: "var(--grid)" }));
+  g.append(el("text", { x: M.left, y: band[0] - 7, class: "title" }, title));
+  let lx = M.left + title.length * 6.6 + 18;
+  for (const item of legend || []) {
+    g.append(el("line", { x1: lx, x2: lx + 14, y1: band[0] - 11, y2: band[0] - 11, stroke: item.color,
+      "stroke-width": item.width || 2, "stroke-dasharray": item.dash || "" }));
+    const text = el("text", { x: lx + 19, y: band[0] - 7 }, item.label);
+    g.append(text);
+    lx += 19 + item.label.length * 5.9 + 16;
+  }
+}
+
+function unitAxis(g, band) {
+  for (const v of [0, 0.5, 1]) {
+    const y = yIn(band, v);
+    if (v === 0.5) g.append(el("line", { x1: M.left, x2: width - M.right, y1: y, y2: y, stroke: "var(--grid)" }));
+    g.append(el("text", { x: M.left - 6, y: y + 4, "text-anchor": "end", class: "muted" }, v.toFixed(1)));
+  }
+}
+
+function draw() {
+  width = Math.max(520, $("chart").clientWidth - 16);
+  svg.setAttribute("viewBox", `0 0 ${width} ${HEIGHT}`);
+  svg.setAttribute("height", HEIGHT);
+  svg.replaceChildren();
+  const tn = turn, right = width - M.right, top = L.audio[0], bottom = L.scores[0] + L.scores[1];
+  const clip = el("clipPath", { id: "plot" }), defs = el("defs", {});
+  clip.append(el("rect", { x: M.left, y: 0, width: right - M.left, height: HEIGHT }));
+  defs.append(clip);
+  svg.append(defs);
+  const plot = el("g", { "clip-path": "url(#plot)" }), chrome = el("g", {});
+  svg.append(chrome, plot);
+
+  // annotated silences, across every panel
+  for (const s of tn.spans) {
+    const end = s.label === "eot" ? Math.max(s.end, tn.duration) : s.end;
+    plot.append(el("rect", { x: x(s.start), y: top, width: Math.max(0, x(end) - x(s.start)),
+      height: bottom - top, fill: s.label === "eot" ? "var(--eot-silence)" : "var(--silence)" }));
+    // the events of an end of turn crowd the start of its silence: label that one at its end
+    if (s.label === "eot" && x(end) - x(s.start) > 110)
+      plot.append(el("text", { x: Math.min(x(end), right) - 4, y: L.audio[0] + L.audio[1] - 5, "text-anchor": "end",
+        class: "muted" }, "end-of-turn silence"));
+    else if (s.label !== "eot" && x(end) - x(s.start) > 34)
+      plot.append(el("text", { x: x(s.start) + 4, y: L.audio[0] + L.audio[1] - 5, class: "muted" },
+        `hold ${(s.end - s.start).toFixed(2)} s`));
+  }
+
+  // audio
+  panel(chrome, L.audio, "Audio", [{ label: "shaded: annotated silence", color: "var(--muted)", width: 6 }]);
+  const env = tn.envelope, mid = L.audio[0] + L.audio[1] / 2, amp = L.audio[1] / 2 - 4;
+  const peak = Math.max(8, ...env.max, ...env.min.map((v) => -v));
+  let up = "", down = "";
+  const i0 = Math.max(0, Math.floor(domain[0] / env.dt)), i1 = Math.min(env.max.length, Math.ceil(domain[1] / env.dt) + 1);
+  for (let i = i0; i < i1; i++) {
+    const px = x(i * env.dt).toFixed(1);
+    up += (i === i0 ? "M" : "L") + px + " " + (mid - env.max[i] / peak * amp).toFixed(1);
+    down = "L" + px + " " + (mid - env.min[i] / peak * amp).toFixed(1) + down;
+  }
+  if (up) plot.append(el("path", { d: up + down + "Z", fill: "var(--wave)" }));
+
+  // transcript, at the time each word starts
+  chrome.append(el("text", { x: M.left - 6, y: L.words[0] + 13, "text-anchor": "end", class: "muted" }, "words"));
+  let free = -Infinity;
+  for (const w of tn.words) {
+    const px = x(w.start);
+    plot.append(el("line", { x1: px, x2: px, y1: L.words[0], y2: L.words[0] + 4, stroke: "var(--axis)" }));
+    if (px < free) continue;
+    plot.append(el("text", { x: px + 2, y: L.words[0] + 14, class: "word" }, w.text));
+    free = px + 2 + w.text.length * 6.2 + 6;
+  }
+
+  // state machine
+  panel(chrome, L.state, "Predictor state");
+  const row = L.state[1] / STATES.length;
+  const rowY = (s) => L.state[0] + STATES.indexOf(s) * row + row / 2;
+  for (const s of STATES) {
+    chrome.append(el("text", { x: M.left - 6, y: rowY(s) + 4, "text-anchor": "end" }, s));
+    chrome.append(el("line", { x1: M.left, x2: right, y1: rowY(s), y2: rowY(s), stroke: "var(--grid)" }));
+  }
+  const segs = stateSegments(tn);
+  segs.forEach((s, i) => {
+    plot.append(el("rect", { x: x(s.from), y: rowY(s.state) - 5, width: Math.max(1.5, x(s.to) - x(s.from)),
+      height: 10, rx: 3, fill: "var(--state)" }));
+    if (i) plot.append(el("line", { x1: x(s.from), x2: x(s.from), y1: rowY(segs[i - 1].state), y2: rowY(s.state),
+      stroke: "var(--state)", "stroke-width": 1.5 }));
+  });
+
+  // Gradium horizons
+  panel(chrome, L.horizons, "Gradium inactivity probability, by horizon",
+    HORIZONS.map((h, i) => ({ label: h, color: `var(--h${i})` })));
+  unitAxis(chrome, L.horizons);
+  HORIZONS.forEach((_, i) => plot.append(el("path", { d: linePath(tn.steps.t, tn.steps.p.map((p) => p[i]), L.horizons),
+    fill: "none", stroke: `var(--h${i})`, "stroke-width": 1.5, "stroke-linejoin": "round" })));
+
+  // scores and thresholds
+  panel(chrome, L.scores, "End-of-turn score", SCORES);
+  unitAxis(chrome, L.scores);
+  const prof = DATA.profile;
+  const thresholds = [["commit", prof.commit_threshold], ["eager", prof.preflight ? prof.eager_threshold : null],
+    ["pause", prof.pause_threshold], ["resume", prof.resume_threshold]].filter((e) => e[1] != null);
+  let lastY = -Infinity;
+  for (const [name, v] of thresholds) {
+    const y = yIn(L.scores, v);
+    chrome.append(el("line", { x1: M.left, x2: right, y1: y, y2: y, stroke: "var(--muted)", "stroke-dasharray": "3 3" }));
+    const ty = Math.max(y + 4, lastY + 12);
+    chrome.append(el("text", { x: right + 6, y: ty }, `${name} ${v.toFixed(2)}`));
+    lastY = ty;
+  }
+  for (const s of SCORES) {
+    if (s.key === "acoustic") {
+      // held from each fire to the end of that silence
+      const ev = tn.acoustic || [];
+      ev.forEach(([when, score], i) => {
+        if (score == null) return;
+        const until = i + 1 < ev.length ? ev[i + 1][0] : tn.duration, y = yIn(L.scores, score);
+        plot.append(el("line", { x1: x(when), x2: x(until), y1: y, y2: y, stroke: s.color, "stroke-width": s.width }));
+        plot.append(el("circle", { cx: x(when), cy: y, r: 4, fill: s.color, stroke: "var(--surface)", "stroke-width": 2 }));
+      });
+    } else {
+      plot.append(el("path", { d: linePath(tn.steps.t, tn.steps[s.key], L.scores), fill: "none", stroke: s.color,
+        "stroke-width": s.width, "stroke-linejoin": "round" }));
+    }
+  }
+
+  // events: a line through every panel, labelled in the strip above
+  chrome.append(el("text", { x: M.left - 6, y: L.events[0] + 13, "text-anchor": "end", class: "muted" }, "events"));
+  // labels of events close together step down and to the right, so that no line (which
+  // starts at its label and goes down) crosses another label
+  let r = -1, clear = -Infinity;
+  for (const e of eventsOf(tn)) {
+    const spec = EVENTS[e.kinds[0]], px = x(e.t), label = e.kinds.map((k) => EVENTS[k].label).join(" + ");
+    if (px < M.left - 1 || px > right + 1) continue;
+    r = px >= clear ? 0 : (r + 1) % EVENT_ROWS;
+    const ly = L.events[0] + 12 + r * 14;
+    // inside the panels only, so the titles between them stay readable
+    for (const band of [[ly + 3, L.events[1] - ly - 3], ...PANELS])
+      plot.append(el("line", { x1: px, x2: px, y1: band[0], y2: band[0] + band[1], stroke: spec.color,
+        "stroke-width": spec.width, "stroke-dasharray": spec.dash }));
+    const fits = px + 4 + label.length * 6.3 < width - 4;   // else to the left of its line
+    chrome.append(el("text", { x: fits ? px + 4 : px - 4, y: ly, "text-anchor": fits ? "start" : "end" }, label));
+    clear = Math.max(clear, px + 4 + label.length * 6.3 + 10);
+  }
+
+  // time axis
+  const span = domain[1] - domain[0];
+  const tick = [0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10].find((s) => span / s <= 12) || 20;
+  for (let t = Math.ceil(domain[0] / tick) * tick; t <= domain[1] + 1e-9; t += tick) {
+    chrome.append(el("line", { x1: x(t), x2: x(t), y1: bottom, y2: bottom + 5, stroke: "var(--axis)" }));
+    chrome.append(el("text", { x: x(t), y: L.axis[0] + 14, "text-anchor": "middle", class: "muted" },
+      t.toFixed(tick < 0.1 ? 2 : tick < 1 ? 1 : 0) + " s"));
+  }
+
+  // overlays: playhead, crosshair, zoom selection
+  svg.append(el("line", { id: "playhead", y1: top, y2: bottom, stroke: "var(--ink)", "stroke-width": 1, opacity: 0.55 }));
+  svg.append(el("line", { id: "cross", y1: top, y2: bottom, stroke: "var(--ink-2)", "stroke-width": 1, visibility: "hidden" }));
+  svg.append(el("rect", { id: "brush", y: top, height: bottom - top, fill: "var(--state)", opacity: 0.15, visibility: "hidden" }));
+  movePlayhead();
+  $("reset").disabled = domain[0] === 0 && domain[1] === turn.duration;
+}
+
+function movePlayhead() {
+  const line = $("playhead");
+  if (!line) return;
+  const px = x(audio.currentTime || 0), shown = px >= M.left && px <= width - M.right;
+  line.setAttribute("x1", px); line.setAttribute("x2", px);
+  line.setAttribute("visibility", shown ? "visible" : "hidden");
+}
+
+function nearestStep(t) {
+  const ts = turn.steps.t;
+  let lo = 0, hi = ts.length - 1;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (ts[m] < t) lo = m + 1; else hi = m; }
+  return lo > 0 && t - ts[lo - 1] < ts[lo] - t ? lo - 1 : lo;
+}
+
+function tipRow(table, key, label, value, cls) {
+  const tr = table.insertRow();
+  if (cls) tr.className = cls;
+  const k = tr.insertCell(); k.className = "k";
+  if (key) { const s = document.createElement("span"); s.className = "key"; s.style.borderColor = key; k.append(s); }
+  k.append(label);
+  const v = tr.insertCell(); v.className = "v"; v.textContent = value;
+}
+
+function showTip(px, py) {
+  const st = turn.steps;
+  if (!st.t.length) return;
+  const i = nearestStep(tOf(px)), t = st.t[i];
+  const cross = $("cross");
+  cross.setAttribute("x1", x(t)); cross.setAttribute("x2", x(t)); cross.setAttribute("visibility", "visible");
+  tip.replaceChildren();
+  const h = document.createElement("h4"); h.textContent = sec(t); tip.append(h);
+  const table = document.createElement("table"); tip.append(table);
+  const span = turn.spans.find((s) => t >= s.start && (t < s.end || s.label === "eot"));
+  tipRow(table, null, "State", st.state[i]);
+  tipRow(table, null, "Annotated", span ? (span.label === "eot" ? "end-of-turn silence" : "hold") : "speech");
+  for (const s of SCORES)
+    tipRow(table, s.color, s.label, fmt(s.key === "acoustic" ? acousticAt(t) : st[s.key][i]),
+      s === SCORES[0] ? "sep" : "");
+  HORIZONS.forEach((label, k) => tipRow(table, `var(--h${k})`, "Silent for " + label, fmt(st.p[i][k]), k ? "" : "sep"));
+  const heard = turn.words.filter((w) => w.arrival <= t + 1e-6);
+  if (heard.length) {
+    const w = heard[heard.length - 1];
+    tipRow(table, null, "Last word received", `${w.text} (${sec(w.start)}, +${Math.round((w.arrival - w.start) * 1000)} ms)`, "sep");
+  }
+  tip.hidden = false;
+  const box = $("chart").getBoundingClientRect(), tw = tip.offsetWidth;
+  tip.style.left = (px + 18 + tw > box.width ? px - tw - 10 : px + 18) + "px";
+  tip.style.top = Math.max(4, Math.min(py - 20, box.height - tip.offsetHeight - 4)) + "px";
+}
+
+function hideTip() { tip.hidden = true; const c = $("cross"); if (c) c.setAttribute("visibility", "hidden"); }
+
+function local(ev) {
+  const r = svg.getBoundingClientRect();
+  return [ev.clientX - r.left, ev.clientY - r.top];
+}
+const clampX = (px) => Math.max(M.left, Math.min(width - M.right, px));
+
+svg.addEventListener("pointerdown", (ev) => { drag = { from: clampX(local(ev)[0]), moved: false }; svg.setPointerCapture(ev.pointerId); });
+svg.addEventListener("pointermove", (ev) => {
+  const [px, py] = local(ev);
+  if (drag) {
+    const to = clampX(px);
+    if (Math.abs(to - drag.from) > 4) drag.moved = true;
+    if (drag.moved) {
+      const b = $("brush");
+      b.setAttribute("x", Math.min(drag.from, to)); b.setAttribute("width", Math.abs(to - drag.from));
+      b.setAttribute("visibility", "visible");
+      hideTip();
+      return;
+    }
+  }
+  if (px >= M.left && px <= width - M.right) showTip(px, py); else hideTip();
+});
+svg.addEventListener("pointerup", (ev) => {
+  if (!drag) return;
+  const to = clampX(local(ev)[0]), d = drag;
+  drag = null;
+  if (d.moved && Math.abs(to - d.from) > 8) {
+    domain = [tOf(Math.min(d.from, to)), tOf(Math.max(d.from, to))];
+    draw();
+  } else {
+    $("brush").setAttribute("visibility", "hidden");
+    if (turn.audio) { audio.currentTime = Math.max(0, tOf(to)); movePlayhead(); }
+  }
+});
+svg.addEventListener("pointerleave", hideTip);
+svg.addEventListener("dblclick", resetZoom);
+function resetZoom() { domain = [0, turn.duration]; draw(); }
+$("reset").addEventListener("click", resetZoom);
+
+function summaryText(s) {
+  const parts = [];
+  if (s.never) parts.push("End of turn never predicted before the recording ended");
+  else if (s.ended_early) parts.push("Turn ended early by a false cut-off");
+  else if (s.decision_ms != null) parts.push(`End of turn predicted ${s.decision_ms} ms after it happened` +
+    (s.delivery_ms !== s.decision_ms ? ` (delivered at ${s.delivery_ms} ms)` : ""));
+  else parts.push("No end-of-turn silence to score");
+  parts.push(`${s.cut} of ${s.holds} holds cut off`);
+  if (s.speech_commits) parts.push(`${s.speech_commits} end of turn predicted inside speech`);
+  if (s.preflights) parts.push(`${s.preflights} preflight${s.preflights > 1 ? "s" : ""}, ${s.wasted} wasted`);
+  return parts.join(" · ");
+}
+
+function fillLog(tn) {
+  const log = $("log");
+  log.replaceChildren();
+  const head = log.insertRow();
+  for (const h of ["Time", "Event", "Detail"]) { const th = document.createElement("th"); th.textContent = h; head.append(th); }
+  const rows = [];
+  for (const s of tn.spans) rows.push([s.start, "annotated " + (s.label === "eot" ? "end of turn" : "hold"),
+    s.label === "eot" ? "" : `until ${sec(s.end)}`]);
+  for (const tr of tn.transitions) rows.push([tr.t, "state", `${tr.from} → ${tr.to}`]);
+  for (const t of tn.commits) rows.push([t, "end of turn predicted", ""]);
+  for (const a of tn.actions) rows.push([a.t, a.kind.replaceAll("_", " "), a.text || ""]);
+  for (const [when, score] of tn.acoustic || [])
+    rows.push([when, "acoustic", score == null ? "silence ended" : `score ${score.toFixed(2)}`]);
+  for (const w of tn.words) rows.push([w.arrival, "word received", `${w.text} (started ${sec(w.start)})`]);
+  rows.sort((a, b) => a[0] - b[0]);
+  for (const [t, kind, detail] of rows) {
+    const tr = log.insertRow();
+    const c = tr.insertCell(); c.className = "t"; c.textContent = sec(t);
+    tr.insertCell().textContent = kind;
+    tr.insertCell().textContent = detail;
+  }
+}
+
+function select(i) {
+  turn = DATA.turns[i];
+  $("turn").selectedIndex = i;
+  $("prev").disabled = i === 0;
+  $("next").disabled = i === DATA.turns.length - 1;
+  $("summary").textContent = summaryText(turn.summary);
+  $("exactness").textContent = turn.exactness;
+  audio.pause();
+  if (turn.audio) audio.src = turn.audio; else audio.removeAttribute("src");
+  $("play").disabled = !turn.audio;
+  $("play").textContent = "Play";
+  domain = [0, turn.duration];
+  fillLog(turn);
+  draw();
+}
+
+function init() {
+  if (!DATA) { document.body.textContent = "This is the template: run visualize.py to fill it."; return; }
+  $("meta").textContent = `Recording ${DATA.tag} · scorer ${DATA.scorer_name} · ${DATA.turns.length} turns · ` +
+    `flush round trip modelled at ${Math.round(DATA.flush_rtt * 1000)} ms`;
+  DATA.turns.forEach((t) => {
+    const o = document.createElement("option");
+    o.textContent = `${t.id} · ${t.cohort} · ${t.duration.toFixed(1)} s`;
+    $("turn").append(o);
+  });
+  for (const [k, v] of Object.entries(DATA.profile)) {
+    const d = document.createElement("div"), dt = document.createElement("dt"), dd = document.createElement("dd");
+    dt.textContent = k; dd.textContent = String(v); d.append(dt, dd); $("profile").append(d);
+  }
+  $("turn").addEventListener("change", (e) => select(e.target.selectedIndex));
+  $("prev").addEventListener("click", () => select($("turn").selectedIndex - 1));
+  $("next").addEventListener("click", () => select($("turn").selectedIndex + 1));
+  $("play").addEventListener("click", () => { if (audio.paused) audio.play(); else audio.pause(); });
+  audio.addEventListener("play", () => { $("play").textContent = "Pause"; requestAnimationFrame(follow); });
+  audio.addEventListener("pause", () => { $("play").textContent = "Play"; movePlayhead(); });
+  audio.addEventListener("ended", () => { audio.currentTime = 0; movePlayhead(); });
+  window.addEventListener("resize", draw);
+  select(0);
+}
+function follow() { movePlayhead(); if (!audio.paused) requestAnimationFrame(follow); }
+init();
+</script>
+</body>
+</html>

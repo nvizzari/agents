@@ -14,6 +14,7 @@ Everything under `data/` is generated, git-ignored, and can be deleted.
 | `train.py` | trains, evaluates and exports the scorer weights | no |
 | `simulate.py` | replays recordings through the plugin's `TurnMachine`; calibrates presets | no |
 | `live_check.py` | end-to-end check of `STTv2` at real-time pacing | yes |
+| `visualize.py` | draws recorded turns as the plugin saw them: audio, state, probabilities, scores | no |
 | `noise.py` | pink and babble noise for the noisy replays (a library) | no |
 | `export_encoder.py` | exports the acoustic model's Whisper-tiny encoder to int8 ONNX | no (Hugging Face) |
 
@@ -34,6 +35,35 @@ Gradium are byte-identical to an eot-bench run.
 
 `collect.py` and `live_check.py` need `GRADIUM_API_KEY` in the environment. The key
 is never printed.
+
+## Looking at a turn
+
+`visualize.py` replays recorded turns through the plugin's `TurnMachine` (the same replay
+as `simulate.py`, with its limits on exactness) and writes one self-contained HTML page
+under `data/viz/`. Each turn is drawn on four time-aligned panels:
+
+- the audio, with the annotated silences, the transcript and the turn's events: flushes,
+  preflights, the predicted and the annotated end of turn;
+- the predictor's state;
+- Gradium's four inactivity probabilities;
+- the score the predictor reads, with the preset's thresholds. With `--scorer acoustic`
+  the acoustic score and the Gradium-only score are drawn next to it.
+
+```bash
+# six random English turns of a machine-mode recording, with the profile it recorded
+eot livekit-plugins/livekit-plugins-gradium/tools/eot/visualize.py --tag pf-balanced-en --lang en
+# the short turns the balanced preset ends latest
+eot livekit-plugins/livekit-plugins-gradium/tools/eot/visualize.py --tag passive --lang en \
+  --preset balanced --pick slow --cohort short_turns
+# named turns, acoustic trees
+eot livekit-plugins/livekit-plugins-gradium/tools/eot/visualize.py --tag passive --lang en \
+  --scorer acoustic --id <turn id> <turn id>
+```
+
+`--pick` is `random`, `slow` (latest decisions), `cut` (a false cut-off) or `wasted` (a
+preflight followed by a resume); the last three replay every candidate turn first, about
+a minute for English. The page embeds the turns' audio, which comes from the benchmark
+dataset: pass `--no-audio` before sharing one.
 
 ## Re-computing the scorer weights (runbook)
 

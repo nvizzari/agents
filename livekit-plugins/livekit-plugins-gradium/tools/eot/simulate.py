@@ -369,6 +369,9 @@ class Trace:
     diverged_at: float | None = None
 
 
+Observer = Callable[[float, Signal, TurnState, TurnState, Sequence[Any]], None]
+
+
 def simulate(
     turn: Turn,
     profile: TurnProfile,
@@ -376,11 +379,16 @@ def simulate(
     *,
     lead: float = DEFAULT_LEAD,
     stop_after: float | None = None,
+    observer: Observer | None = None,
 ) -> Trace:
     """Drive the plugin's `TurnMachine` over one recorded turn.
 
     With `stop_after`, the replay ends at the first commit at or after that audio time:
     no metric reads anything later, and skipping the rest saves most of the scoring.
+
+    `observer` is called after every signal the machine consumes, replayed flush replies
+    included, with the audio time, the signal, the state before and after, and the
+    actions the machine returned (`visualize.py` draws them).
     """
     machine = TurnMachine(profile, scorer)
     tr = Trace()
@@ -398,6 +406,8 @@ def simulate(
         prev = machine.state
         actions = machine.on_signal(sig)
         new = machine.state
+        if observer is not None:
+            observer(now, sig, prev, new, actions)
         is_step = isinstance(sig, Step)
         if prev in (TurnState.PAUSED, TurnState.EAGER) and new not in (
             TurnState.PAUSED,
