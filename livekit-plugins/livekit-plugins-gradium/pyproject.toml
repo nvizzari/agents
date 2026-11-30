@@ -28,6 +28,11 @@ dependencies = [
     "livekit",
 ]
 
+[project.optional-dependencies]
+# the acoustic end-of-turn model of `STTv2` (stt_v2/acoustic.py); without it, STTv2 scores
+# turns from Gradium's signals alone
+acoustic = ["onnxruntime>=1.18"]
+
 [project.urls]
 Documentation = "https://docs.livekit.io"
 Website = "https://livekit.io/"
@@ -38,6 +43,8 @@ path = "livekit/plugins/gradium/version.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["livekit"]
+# the Git LFS rule of the encoder file is of no use in an installed package
+exclude = ["**/.gitattributes"]
 
 [tool.hatch.build.targets.sdist]
 include = ["/livekit"]

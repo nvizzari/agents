@@ -15,6 +15,12 @@ Features come from running `FeatureWindow` (the plugin's own code) over the reco
 streams, so training and live scoring share one implementation. A score is read at each
 100 ms grid point of each annotated silence span from the last step with
 `audio_time <= timestamp`, then scored with the eot-bench policy sweep.
+
+The acoustic part (format 3) is trained the same way: the plugin's `AudioTail` and
+encoder run on each turn's audio (`common.acoustic_events`), a logistic head turns each
+fire's embedding into a probability, out-of-fold on the training languages so the trees
+never read a score the head was fitted on, and the `fused` and acoustic `post_flush`
+trees read it as `ac` / `ac_age`, fed through `Driver` as the plugin feeds it.
 """
 
 from __future__ import annotations
@@ -39,22 +45,30 @@ from common import (  # noqa: E402
     LANGUAGES,
     REVISION,
     WEIGHTS_DIR,
+    AcousticEvents,
     Driver,
+    acoustic_events,
     default_bench_path,
     import_harness,
     iter_rows,
     raw_path,
     read_records,
 )
+from sklearn.decomposition import PCA  # noqa: E402
 from sklearn.ensemble import HistGradientBoostingClassifier  # noqa: E402
+from sklearn.linear_model import LogisticRegression  # noqa: E402
 from sklearn.metrics import roc_auc_score  # noqa: E402
 from sklearn.model_selection import GroupKFold  # noqa: E402
+from sklearn.pipeline import make_pipeline  # noqa: E402
+from sklearn.preprocessing import StandardScaler  # noqa: E402
 
+from livekit.plugins.gradium.stt_v2 import acoustic  # noqa: E402
 from livekit.plugins.gradium.stt_v2.profiles import (  # noqa: E402
     DEFAULT_MIN_SILENCE as PRESET_MIN_SILENCE,
     PresetTable,
 )
 from livekit.plugins.gradium.stt_v2.scorer import (  # noqa: E402
+    ACOUSTIC_FORMAT_VERSION,
     FEATURE_SET,
     FEATURES,
     FORMAT_VERSION,
@@ -78,8 +92,11 @@ from eot_harness.metrics import (  # noqa: E402
 EPS = 1e-6
 NON_EN = tuple(lang for lang in LANGUAGES if lang != "en")
 COHORTS = ("general", "accented", "short_turns")
-PASSIVE_FEATURES = [f for f in FEATURES if f != "steps_since_flush"]
-POST_FLUSH_FEATURES = list(FEATURES)
+ACOUSTIC_FEATURES = ["ac", "ac_age"]
+PASSIVE_FEATURES = [f for f in FEATURES if f not in ("steps_since_flush", *ACOUSTIC_FEATURES)]
+POST_FLUSH_FEATURES = [f for f in FEATURES if f not in ACOUSTIC_FEATURES]
+FUSED_FEATURES = PASSIVE_FEATURES + ACOUSTIC_FEATURES
+ACOUSTIC_POST_FLUSH_FEATURES = POST_FLUSH_FEATURES + ACOUSTIC_FEATURES
 PARAMS: dict[str, Any] = {
     "max_iter": 100,
     "learning_rate": 0.1,
@@ -108,11 +125,13 @@ class _Recorder:
         self.times: list[float] = []
         self.vectors: list[list[float]] = []
         self.flushed: list[bool] = []
+        self.acoustic: list[bool] = []
 
     def on_step(self, step: Step) -> float:
         self.vectors.append(self.window.on_step(step))
         self.times.append(step.audio_time)
         self.flushed.append(self.window.flushed)
+        self.acoustic.append(self.window.acoustic)
         return 0.0
 
     def on_word(self, word: Word, audio_time: float) -> None:
@@ -120,6 +139,9 @@ class _Recorder:
 
     def on_flush(self) -> None:
         self.window.on_flush()
+
+    def on_acoustic(self, score: float | None, audio_time: float) -> None:
+        self.window.on_acoustic(score, audio_time)
 
 
 def spans_by_id(langs: Iterable[str]) -> dict[str, list[dict[str, Any]]]:
@@ -131,16 +153,23 @@ def spans_by_id(langs: Iterable[str]) -> dict[str, list[dict[str, Any]]]:
 
 
 def build_table(mode: str, langs: Iterable[str]) -> pd.DataFrame:
-    """One row per (turn, span, grid point) with the features of the step scored there."""
+    """One row per (turn, span, grid point) with the features of the step scored there.
+
+    The acoustic events are fed with each fire's position in `acoustic_events(mode,
+    langs)` (plus one) in place of its score, so `ac_slot` names the fire in effect at
+    each row (0: none) and `with_acoustic` fills `ac` for any head.
+    """
     langs = list(langs)
     spans_of = spans_by_id(langs)
+    events = acoustic_events(mode, langs)
+    slots = np.arange(1, len(events.fire_ids) + 1, dtype=np.float64)
     meta: list[tuple[Any, ...]] = []
     feats: list[list[float]] = []
     flags: list[tuple[bool, bool]] = []
     zero = [0.0] * len(FEATURES)
     for rec in read_records(mode, langs):
         rec_ = _Recorder()
-        driver = Driver(rec_)
+        driver = Driver(rec_, acoustic=events.scored(rec["id"], slots))
         for msg in rec["messages"]:
             driver.feed(msg)
         times = np.asarray(rec_.times)
@@ -162,7 +191,74 @@ def build_table(mode: str, langs: Iterable[str]) -> pd.DataFrame:
     df["has_step"] = [f[0] for f in flags]
     df["flushed"] = [f[1] for f in flags]
     df["y"] = (df["label"] == "eot").astype(int)
+    df["ac_slot"] = df["ac"].astype(np.int64)
+    df["ac"] = 0.0
     return df
+
+
+def with_acoustic(df: pd.DataFrame, scores: np.ndarray) -> pd.DataFrame:
+    """`df` with `ac` set to the score of the fire in effect at each row."""
+    slot = df["ac_slot"].to_numpy()
+    out = df.copy()
+    out["ac"] = np.where(slot > 0, np.asarray(scores)[np.maximum(slot - 1, 0)], 0.0)
+    return out
+
+
+# --- acoustic head ------------------------------------------------------------------
+
+HEAD_PCA = 64
+HEAD_C = 0.1
+
+
+def head_model() -> Any:
+    return make_pipeline(
+        StandardScaler(),
+        PCA(HEAD_PCA, random_state=0),
+        LogisticRegression(C=HEAD_C, max_iter=2000),
+    )
+
+
+def fire_labels(events: AcousticEvents) -> np.ndarray:
+    """1 for a fire at most 0.1 s before the end-of-turn silence starts, or later."""
+    starts: dict[str, float] = {}
+    for lang in set(events.fire_languages):
+        for turn, spans in spans_by_id([lang]).items():
+            ends = [s["start"] for s in spans if s["label"] == "eot"]
+            starts[turn] = min(ends) if ends else np.inf
+    first = np.array([starts[i] for i in events.fire_ids])
+    return (events.fire_times >= first - 0.1).astype(int)
+
+
+def acoustic_head(events: AcousticEvents, train: np.ndarray) -> tuple[np.ndarray, dict[str, Any]]:
+    """Head scores of every fire, and the exported head trained on the fires in `train`.
+
+    Training fires are scored out-of-fold (5 folds grouped by turn), so the trees never
+    read a score the head was fitted on; the others by the head trained on all training
+    fires, which is the one exported.
+    """
+    y = fire_labels(events)
+    turns = np.array(events.fire_ids)
+    x = events.embeddings
+    scores = np.zeros(len(y))
+    idx = np.flatnonzero(train)
+    for tr, te in GroupKFold(n_splits=5).split(idx, groups=turns[idx]):
+        model = head_model().fit(x[idx[tr]], y[idx[tr]])
+        scores[idx[te]] = model.predict_proba(x[idx[te]])[:, 1]
+    final = head_model().fit(x[train], y[train])
+    if (~train).any():
+        scores[~train] = final.predict_proba(x[~train])[:, 1]
+    return scores, export_head(final)
+
+
+def export_head(model: Any) -> dict[str, Any]:
+    """Scaler, PCA and logistic regression folded into one linear map of the embedding."""
+    scaler, pca, lr = (
+        model.named_steps[k] for k in ("standardscaler", "pca", "logisticregression")
+    )
+    w = pca.components_.T @ lr.coef_.ravel()  # on the scaled embedding
+    coef = w / scaler.scale_
+    intercept = float(lr.intercept_[0] - w @ pca.mean_ - coef @ scaler.mean_)
+    return {"coef": coef.astype(float).tolist(), "intercept": intercept}
 
 
 # --- models -------------------------------------------------------------------------
@@ -187,6 +283,42 @@ def oof(df: pd.DataFrame, features: list[str], folds: int = 5) -> np.ndarray:
     out = np.zeros(len(df))
     for tr, te in GroupKFold(n_splits=folds).split(df, groups=df["id"]):
         out[te] = predict(fit(df.iloc[tr], features), df.iloc[te], features)
+    return out
+
+
+def english_oof(args: argparse.Namespace) -> dict[str, np.ndarray]:
+    """Out-of-fold scores of the English passive rows: 5 folds grouped by turn, the other
+    13 languages always in training, the head and the trees trained without the fold.
+
+    This is the honest estimate once English is in the training data: every other
+    English number of weights trained on all 14 languages is in-sample.
+    """
+    passive = tables("passive", args.rebuild)
+    en_mask = (passive.language == "en").to_numpy()
+    en = passive[en_mask]
+    out = {"passive": np.zeros(len(en)), "acoustic": np.zeros(len(en))}
+    for _, te in GroupKFold(n_splits=5).split(en, groups=en["id"]):
+        held = frozenset(en["id"].iloc[te])
+        p_ac = acoustic_tables(list(LANGUAGES), args, exclude=held)[0]
+        test = p_ac.id.isin(held).to_numpy()
+        train_rows, test_rows = p_ac[~test], p_ac[test]
+        # test rows in the same order as `en` (the table keeps its row order)
+        pos = np.flatnonzero(np.isin(en["id"].to_numpy(), list(held)))
+        out["passive"][pos] = predict(
+            fit(train_rows, PASSIVE_FEATURES), test_rows, PASSIVE_FEATURES
+        )
+        out["acoustic"][pos] = fused_predict(train_rows, test_rows)
+    return out
+
+
+def fused_predict(train: pd.DataFrame, df: pd.DataFrame) -> np.ndarray:
+    """The acoustic scorer on passive rows: `fused` trees (trained on `train` rows with an
+    acoustic score in effect) where one is in effect in `df`, passive trees elsewhere."""
+    out = predict(fit(train, PASSIVE_FEATURES), df, PASSIVE_FEATURES)
+    on = (df["ac_slot"] > 0).to_numpy()
+    if on.any():
+        fused = fit(train[train["ac_slot"] > 0], FUSED_FEATURES)
+        out[on] = predict(fused, df[on], FUSED_FEATURES)
     return out
 
 
@@ -322,6 +454,21 @@ def cmd_report(args: argparse.Namespace) -> None:
     scores["Learned, trained on 13 other languages (held out)"] = predict(
         xling, en, PASSIVE_FEATURES
     )
+    p_ac = acoustic_tables(list(NON_EN), args)[0]
+    en_ac, non_ac = p_ac[p_ac.language == "en"], p_ac[p_ac.language != "en"]
+    scores["Learned + acoustic, trained on 13 other languages (held out)"] = fused_predict(
+        non_ac, en_ac
+    )
+    en_oof = english_oof(args)
+    scores["Learned, OOF on English, other languages in training"] = en_oof["passive"]
+    scores["Learned + acoustic, OOF on English, other languages in training"] = en_oof["acoustic"]
+    p_all = acoustic_tables(list(LANGUAGES), args)[0]
+    scores["Learned, all 14 languages (IN-SAMPLE)"] = predict(
+        fit(df, PASSIVE_FEATURES), en, PASSIVE_FEATURES
+    )
+    scores["Learned + acoustic, all 14 languages (IN-SAMPLE)"] = fused_predict(
+        p_all, p_all[p_all.language == "en"]
+    )
     scores["Learned, 5-fold OOF on English"] = oof(en, PASSIVE_FEATURES)
     all_oof = oof(df, PASSIVE_FEATURES)
     scores["Learned, 5-fold OOF on all 14 languages"] = all_oof[(df.language == "en").to_numpy()]
@@ -351,24 +498,31 @@ def cmd_report(args: argparse.Namespace) -> None:
         held = df[df.language == lang]
         model = xling if lang == "en" else fit(df[df.language != lang], PASSIVE_FEATURES)
         lids = set(held["id"])
+        if lang == "en":
+            held_ac, trained_ac = en_ac, non_ac
+        else:
+            lp = acoustic_tables([x for x in LANGUAGES if x != lang], args)[0]
+            held_ac, trained_ac = lp[lp.language == lang], lp[lp.language != lang]
         m = {
             "fallback": bench(held, fallback(held)),
             "learned": bench(held, predict(model, held, PASSIVE_FEATURES)),
+            "learned + acoustic": bench(held_ac, fused_predict(trained_ac, held_ac)),
             **{n: reference(args.bench, lang, run, lids) for n, run in REFERENCES.items()},
         }
         results["languages"][lang] = m
         lrows.append((lang, m))
         print(lang, {k: (round(v["lat5"]) if v else None) for k, v in m.items()}, flush=True)
     print(
-        "\n| Language | Fallback @5% / @10% | Learned (other 13) @5% / @10% | Gradium committed @5% / @10% | v1.1 committed @5% / @10% |"
+        "\n| Language | Fallback @5% / @10% | Learned (other 13) @5% / @10% | Learned + acoustic (other 13) @5% / @10% | Gradium committed @5% / @10% | v1.1 committed @5% / @10% |"
     )
-    print("|---|---|---|---|---|")
+    print("|---|---|---|---|---|---|")
     for lang, m in lrows:
         cells = [
             "n/a" if v is None else f"{v['lat5']:.0f} / {v['lat10']:.0f} ms"
             for v in (
                 m["fallback"],
                 m["learned"],
+                m["learned + acoustic"],
                 m["Gradium (committed)"],
                 m["LiveKit v1.1 (committed)"],
             )
@@ -511,6 +665,18 @@ def training_meta(langs: list[str], modes: list[str], df: pd.DataFrame) -> dict[
     }
 
 
+def carried_acoustic_presets(path: Path) -> dict[str, Any]:
+    """`carried_presets` for the acoustic trees: those of the file at `path`, else its
+    format 1 presets, else the bundled default's. Stale until calibrated."""
+    try:
+        w = load_weights(path)
+        presets, origin = (w.acoustic or w).presets, f"carried over from {path.name}"
+    except (OSError, ValueError):
+        presets, origin = load_weights("default").presets, "copied from the bundled default"
+    print(f"{path.name} acoustic presets are {origin}; re-calibrate, then run `set-presets`")
+    return presets.to_dict()
+
+
 def carried_presets(path: Path, language: str | None = None) -> dict[str, Any]:
     """Presets for weights about to be written at `path` (its `language` entry, for a
     per-language file).
@@ -538,7 +704,10 @@ def write_weights(
     *,
     with_flush: bool,
     presets: dict[str, Any],
+    acoustic_presets: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Train and lay out one weight set. With `acoustic_presets`, a format 3 set: the
+    format 1 trees plus the acoustic head and trees (which need the flush recordings)."""
     passive = tables("passive", args.rebuild)
     p_rows = passive[passive.language.isin(langs)]
     pas = fit(p_rows, PASSIVE_FEATURES)
@@ -565,7 +734,63 @@ def write_weights(
         "presets": presets,
         "sets": {k: export_forest(m, f) for k, (m, f) in models.items()},
     }
+    if acoustic_presets is not None:
+        if not with_flush:
+            raise SystemExit("the acoustic post_flush trees need the flush recordings")
+        p_ac, f_ac, head = acoustic_tables(langs, args)
+        # the acoustic trees only score steps with an acoustic score in effect
+        p_ac = p_ac[p_ac.language.isin(langs) & (p_ac.ac_slot > 0)]
+        f_ac = f_ac[f_ac.language.isin(langs) & f_ac.flushed & (f_ac.ac_slot > 0)]
+        models["acoustic_fused"] = (fit(p_ac, FUSED_FEATURES), FUSED_FEATURES)
+        models["acoustic_post_flush"] = (
+            fit(f_ac, ACOUSTIC_POST_FLUSH_FEATURES),
+            ACOUSTIC_POST_FLUSH_FEATURES,
+        )
+        spec["format"] = ACOUSTIC_FORMAT_VERSION
+        spec["acoustic"] = {
+            "encoder_sha256": acoustic.file_sha256(acoustic.ENCODER_FILE),
+            "trigger": acoustic.TRIGGER,
+            "head": head,
+            "training": {
+                "head": {
+                    "embedding": "whisper-tiny encoder, 8 s window, pooled last 2 s ++ last 0.5 s",
+                    "pca": HEAD_PCA,
+                    "C": HEAD_C,
+                    "label": "fire at most 0.1 s before the end-of-turn silence, or later",
+                    "languages": langs,
+                },
+                "fused": training_meta(langs, ["passive"], p_ac),
+                "post_flush": training_meta(langs, ["flush"], f_ac),
+            },
+            "presets": acoustic_presets,
+            "sets": {
+                "fused": export_forest(*models["acoustic_fused"]),
+                "post_flush": export_forest(*models["acoustic_post_flush"]),
+            },
+        }
     return {"spec": spec, "models": models}
+
+
+def acoustic_tables(
+    langs: list[str], args: argparse.Namespace, exclude: frozenset[str] = frozenset()
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
+    """The passive and flush tables with `ac` from a head trained on `langs` but not on
+    the turns in `exclude` (out-of-fold on its training turns), and that head as
+    exported."""
+    passive = tables("passive", args.rebuild)
+    flush = tables("flush", args.rebuild)
+    p_events = acoustic_events("passive", LANGUAGES)
+    train = np.isin(p_events.fire_languages, langs) & ~np.isin(p_events.fire_ids, list(exclude))
+    scores, head = acoustic_head(p_events, train)
+    # the flush recordings replay the same audio: same fires, so same scores by (turn, time)
+    by_fire = dict(
+        zip(zip(p_events.fire_ids, p_events.fire_times.round(3), strict=True), scores, strict=True)
+    )
+    f_events = acoustic_events("flush", LANGUAGES)
+    f_scores = np.array(
+        [by_fire[k] for k in zip(f_events.fire_ids, f_events.fire_times.round(3), strict=True)]
+    )
+    return with_acoustic(passive, scores), with_acoustic(flush, f_scores), head
 
 
 def recorded_server(langs: list[str], modes: list[str]) -> dict[str, Any]:
@@ -640,8 +865,23 @@ def cmd_policy(args: argparse.Namespace) -> None:
     save(out["spec"], DATA_DIR / "policy.json")
 
 
-def write_fixture(models: dict[str, Any], weights_name: str) -> None:
-    """Pin a few held-out English turns and the scikit-learn score at every step."""
+def encoder_probe() -> np.ndarray:
+    """Seeded audio for the encoder parity check: 6 s of noise bursts, then 2 s of quiet."""
+    rng = np.random.default_rng(0)
+    x = rng.standard_normal(8 * acoustic.SAMPLE_RATE) * 3000.0
+    x[: 6 * acoustic.SAMPLE_RATE] *= np.repeat(rng.uniform(0, 1, 60), acoustic.SAMPLE_RATE // 10)
+    x[6 * acoustic.SAMPLE_RATE :] *= 0.01
+    return x.astype(np.int16)
+
+
+def write_fixture(models: dict[str, Any], weights_name: str, head: dict[str, Any]) -> None:
+    """Pin a few held-out English turns and the scikit-learn score at every step.
+
+    `turns` replay the format 1 trees; `acoustic_turns` the same turns with their acoustic
+    events, scored by the exported head, through the acoustic trees. `encoder` pins the
+    embedding of `encoder_probe()`, so a test sees the encoder and front end it runs
+    still give what the head was trained on.
+    """
     picks = []
     for mode, want in (("passive", 3), ("flush", 2)):
         for rec in read_records(mode, ["en"]):
@@ -651,45 +891,74 @@ def write_fixture(models: dict[str, Any], weights_name: str) -> None:
                 want -= 1
             if want == 0:
                 break
-    turns = []
+    coef, intercept = np.asarray(head["coef"]), head["intercept"]
+    out: dict[str, list[dict[str, Any]]] = {"turns": [], "acoustic_turns": []}
     for rec in picks:
-        r = _Recorder()
-        driver = Driver(r)
-        events: list[list[Any]] = []
-        for msg in rec["messages"]:
-            step = driver.feed(msg)
-            if msg.get("type") == FLUSH_SENT:
-                events.append(["flush"])
-            elif step is not None:
-                events.append(["step", step.audio_time, *step.probs])
-            elif msg.get("type") == "text":
-                events.append(["word", msg["text"], msg["start_s"]])
-        x = np.asarray(r.vectors)
-        flushed = np.asarray(r.flushed)
-        expected = np.empty(len(x))
-        for key, mask in (("passive", ~flushed), ("post_flush", flushed)):
-            if mask.any():
-                model, feats = models[key]
-                cols = [FEATURES.index(f) for f in feats]
-                expected[mask] = model.predict_proba(x[mask][:, cols])[:, 1]
-        turns.append(
-            {"id": rec["id"], "mode": rec["mode"], "events": events, "expected": expected.tolist()}
-        )
+        events = acoustic_events(rec["mode"], ["en"])
+        z = events.embeddings.astype(np.float64) @ coef + intercept
+        scored = events.scored(rec["id"], 1.0 / (1.0 + np.exp(-z)))
+        for key, feed in (("turns", []), ("acoustic_turns", scored)):
+            r = _Recorder()
+            driver = Driver(r, acoustic=feed)
+            log: list[list[Any]] = []
+            pending = list(feed)
+            for msg in rec["messages"]:
+                if msg.get("type") == "step" and msg.get("total_duration_s"):
+                    t = float(msg["total_duration_s"])
+                    while pending and pending[0][0] <= t + 0.004:
+                        log.append(["acoustic", *pending.pop(0)])
+                step = driver.feed(msg)
+                if msg.get("type") == FLUSH_SENT:
+                    log.append(["flush"])
+                elif step is not None:
+                    log.append(["step", step.audio_time, *step.probs])
+                elif msg.get("type") == "text":
+                    log.append(["word", msg["text"], msg["start_s"]])
+            x = np.asarray(r.vectors)
+            flushed = np.asarray(r.flushed)
+            on = np.asarray(r.acoustic) & (key == "acoustic_turns")
+            expected = np.empty(len(x))
+            masks = {
+                "passive": ~flushed & ~on,
+                "post_flush": flushed & ~on,
+                "acoustic_fused": ~flushed & on,
+                "acoustic_post_flush": flushed & on,
+            }
+            for name, mask in masks.items():
+                if mask.any():
+                    model, feats = models[name]
+                    cols = [FEATURES.index(f) for f in feats]
+                    expected[mask] = model.predict_proba(x[mask][:, cols])[:, 1]
+            out[key].append(
+                {"id": rec["id"], "mode": rec["mode"], "events": log, "expected": expected.tolist()}
+            )
+    encoder = {
+        "sha256": acoustic.file_sha256(acoustic.ENCODER_FILE),
+        "embedding": acoustic.load_encoder().embed(encoder_probe()).tolist(),
+    }
     FIXTURE_PATH.write_text(
-        json.dumps({"weights": weights_name, "turns": turns}, separators=(",", ":")) + "\n"
+        json.dumps({"weights": weights_name, **out, "encoder": encoder}, separators=(",", ":"))
+        + "\n"
     )
-    print(f"wrote {FIXTURE_PATH} ({sum(len(t['expected']) for t in turns)} steps)")
+    n = sum(len(t["expected"]) for t in out["turns"] + out["acoustic_turns"])
+    print(f"wrote {FIXTURE_PATH} ({n} steps)")
 
 
 def cmd_export(args: argparse.Namespace) -> None:
+    """The bundled weights, both trained on all 14 languages, English included: every
+    English benchmark number they give is in-sample (`report` prints the out-of-fold
+    estimate). `default.json` carries the format 1 presets of `all-languages.json`, whose
+    format 1 trees it now shares, and both carry the same acoustic presets."""
     default = write_weights(
-        "gradium-eot-xling-v1",
-        "Learned end-of-turn score trained on the 13 non-English languages of eot-bench "
-        "validation; English is held out.",
-        list(NON_EN),
+        "gradium-eot-all-v2",
+        "Learned end-of-turn score trained on all 14 languages of eot-bench validation, "
+        "English included, with the acoustic model: its English benchmark numbers are "
+        "in-sample.",
+        list(LANGUAGES),
         args,
         with_flush=True,
-        presets=carried_presets(WEIGHTS_DIR / "default.json"),
+        presets=carried_presets(WEIGHTS_DIR / "all-languages.json"),
+        acoustic_presets=carried_acoustic_presets(WEIGHTS_DIR / "default.json"),
     )
     save(default["spec"], WEIGHTS_DIR / "default.json")
     full = write_weights(
@@ -700,9 +969,10 @@ def cmd_export(args: argparse.Namespace) -> None:
         args,
         with_flush=True,
         presets=carried_presets(WEIGHTS_DIR / "all-languages.json"),
+        acoustic_presets=carried_acoustic_presets(WEIGHTS_DIR / "default.json"),
     )
     save(full["spec"], WEIGHTS_DIR / "all-languages.json")
-    write_fixture(default["models"], "default")
+    write_fixture(default["models"], "default", default["spec"]["acoustic"]["head"])
 
 
 def cmd_export_held_out(args: argparse.Namespace) -> None:
@@ -724,6 +994,7 @@ def cmd_export_held_out(args: argparse.Namespace) -> None:
             with_flush=True,
             # the benchmark reads the score only; these mirror the bundled default
             presets=load_weights("default").presets.to_dict(),
+            acoustic_presets=carried_acoustic_presets(WEIGHTS_DIR / "default.json"),
         )["spec"]
         save(spec, out_dir / f"{lang}.json")
 
@@ -774,6 +1045,7 @@ def cmd_set_presets(args: argparse.Namespace) -> None:
 
     Each `--tuned` file is an output of `simulate.py tune`: eagerness -> {"profile": ...}.
     Levels absent from every file keep the presets the weights file already has.
+    `--acoustic` writes the presets of the acoustic trees (format 3) instead.
     """
     path = weights_path(args.weights)
     root = json.loads(path.read_text())
@@ -788,7 +1060,10 @@ def cmd_set_presets(args: argparse.Namespace) -> None:
     else:
         spec = root
     current = load_weights(path, args.language)
-    knobs = current.presets.to_dict()
+    tuned_for = current.acoustic if args.acoustic else current
+    if tuned_for is None:
+        raise SystemExit(f"{path} has no acoustic trees")
+    knobs = tuned_for.presets.to_dict()
     for tuned_path in args.tuned:
         for level, entry in json.loads(Path(tuned_path).read_text()).items():
             profile = dict(entry["profile"])
@@ -809,8 +1084,11 @@ def cmd_set_presets(args: argparse.Namespace) -> None:
             print(f"{level}: from {tuned_path}")
     # validates levels, knob names, ranges and ordering
     table = PresetTable.from_dict(knobs, delay_in_frames=current.delay_in_frames)
-    sets = spec.pop("sets")
-    spec.update(presets=table.to_dict(), sets=sets)
+    if args.acoustic:
+        spec["acoustic"]["presets"] = table.to_dict()
+    else:
+        sets = spec.pop("sets")
+        spec.update(presets=table.to_dict(), sets=sets)
     save(root, path)
 
 
@@ -900,6 +1178,9 @@ def main() -> None:
     presets.add_argument("--weights", required=True, help="bundled name or path to a weights file")
     presets.add_argument("--tuned", nargs="+", required=True, help="`simulate.py tune` outputs")
     presets.add_argument("--language", help="the entry to write, in a per-language file")
+    presets.add_argument(
+        "--acoustic", action="store_true", help="write the presets of the acoustic trees"
+    )
     per_lang = sub.add_parser("export-per-language")
     per_lang.add_argument(
         "--out", required=True, help="weights file to write, with exactly the entries listed"

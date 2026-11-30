@@ -15,6 +15,7 @@ Everything under `data/` is generated, git-ignored, and can be deleted.
 | `simulate.py` | replays recordings through the plugin's `TurnMachine`; calibrates presets | no |
 | `live_check.py` | end-to-end check of `STTv2` at real-time pacing | yes |
 | `noise.py` | pink and babble noise for the noisy replays (a library) | no |
+| `export_encoder.py` | exports the acoustic model's Whisper-tiny encoder to int8 ONNX | no (Hugging Face) |
 
 ## Environment
 
@@ -23,7 +24,7 @@ dependencies, so `livekit.plugins.gradium.stt_v2` is the code in this checkout:
 
 ```bash
 alias eot='uv run --no-sync --with scikit-learn --with pandas --with pyarrow \
-  --with librosa --with soundfile --with huggingface_hub python -I'
+  --with librosa --with soundfile --with huggingface_hub --with onnxruntime python -I'
 ```
 
 Scoring uses an [eot-bench](https://github.com/livekit/eot-bench) checkout, found at
@@ -140,12 +141,13 @@ these holds:
    ```
 
    This writes:
-   - `stt_v2/weights/default.json` (`gradium-eot-xling-v1`): trained on the 13
-     non-English languages. English is never seen, so English numbers are held out.
-     The plugin loads it under the name `default`.
-   - `stt_v2/weights/all-languages.json` (`gradium-eot-all-v1`): trained on all 14
-     languages. It is in-sample for every benchmark language: never publish benchmark
-     numbers computed with it.
+   - `stt_v2/weights/default.json` (`gradium-eot-all-v2`): trained on all 14 languages,
+     English included, with the acoustic model. The plugin loads it under the name
+     `default`. Every benchmark number it gives is in-sample; `train.py report` prints
+     the honest estimate for English: out-of-fold by turn (5 folds, the other languages
+     always in training). Evaluate it on a separate evalset.
+   - `stt_v2/weights/all-languages.json` (`gradium-eot-all-v1`): the same training, the
+     format 1 trees it shipped with, the same acoustic part.
    - `tests/gradium_scorer_steps.json`: the parity fixture (step 7).
 
    A weights file is a complete detector version: trees, the feature definitions they
@@ -230,13 +232,45 @@ these holds:
 
 ### 6. Never
 
-- Train the `default` weights on English validation turns. English is the held-out
-  language every published number relies on.
-- Publish numbers computed in-sample: `all-languages.json` on any benchmark language,
-  or a leave-one-language-out file on its own language.
+- Publish a benchmark number of the bundled weights without saying it is in-sample:
+  they are trained on every benchmark language. Quote the out-of-fold estimate of
+  `train.py report` next to it, or a separate evalset.
 - Reuse preset thresholds across weight sets or server models. Re-calibrate.
 - Change what an existing feature computes once weights trained on it are released.
   Files already deployed depend on it; see below.
+
+## Acoustic model
+
+`STTv2` with the `acoustic` extra also scores the audio it sends (`stt_v2/acoustic.py`):
+an energy trigger fires once per silence, after 0.2 s at a step boundary; the
+Whisper-tiny encoder (int8 ONNX, 8 s window) embeds the audio up to there, and a logistic
+head turns the embedding into a probability, read by the scorer as `ac` / `ac_age` from
+the next step until the silence ends. While a score is in effect, the weight set's
+acoustic trees (`acoustic.sets.fused`, or its `post_flush` after a flush) score the step;
+otherwise its format 1 trees do, so a stream on which the trigger never fires (steady
+noise) is scored exactly as without the model. The acoustic trees have their own presets
+(`acoustic.presets`).
+
+The tools run the plugin's own trigger and encoder on each turn's audio and cache the
+result under `data/derived/acoustic/<trigger>-<encoder sha>/` (`common.acoustic_events`):
+about 10 minutes for the 14 languages on 8 cores. `train.py export` trains the head
+out-of-fold on the training languages and writes format 3 files. Calibrate the acoustic
+presets like the others, with `--scorer acoustic`, and write them with `set-presets
+--acoustic`:
+
+```bash
+eot livekit-plugins/livekit-plugins-gradium/tools/eot/simulate.py --scorer acoustic tune --joint
+eot livekit-plugins/livekit-plugins-gradium/tools/eot/train.py set-presets --weights default \
+  --acoustic --tuned livekit-plugins/livekit-plugins-gradium/tools/eot/data/sim/tune_acoustic_passive.json
+```
+
+`collect.py --mode machine --scorer acoustic` records the acoustic machine live (the
+scores are computed from the turn's audio and reach the machine before the step they
+precede, as in the plugin); `simulate.py --scorer acoustic replay` replays it.
+
+Re-exporting the encoder (`export_encoder.py`, needs PyTorch and transformers) changes
+every embedding: weights files record the encoder's SHA-256 and the trigger version, and
+the plugin runs without the acoustic model when either differs.
 
 ## Weights file versions
 
@@ -250,11 +284,14 @@ Each kind of change has its own version in `stt_v2/scorer.py`:
 | An existing feature must compute differently | Add a feature set: a new `FeatureWindow` class registered under a new number in `_FEATURE_SETS`, and set `FEATURE_SET` to it. The old class stays, frozen, for the files trained on it. |
 | The file layout | Add a parser under a new number in `_PARSERS` and set `FORMAT_VERSION` (single set) or `PER_LANGUAGE_FORMAT_VERSION` to it. Existing parsers stay. |
 
-Today there are two layouts, one feature set (1):
+Today there are three layouts, one feature set (1):
 
-- format 1: one weight set, used for every language (`default.json`);
+- format 1: one weight set, used for every language;
 - format 2: one weight set per language under `languages`, each a format 1 file without
-  its `format` field. Every set must share one server model and model delay.
+  its `format` field. Every set must share one server model and model delay;
+- format 3: a format 1 file plus `acoustic` (encoder SHA-256, trigger version, head,
+  presets and the `fused` and `post_flush` acoustic trees): `default.json`. Without the
+  acoustic model it behaves as its format 1 part.
 
 ## Per-language weights files
 
@@ -300,10 +337,17 @@ costs. Its module docstring says what is exact and what is modelled.
 ```bash
 # the score cache changes nothing (1,800 replays compared)
 eot livekit-plugins/livekit-plugins-gradium/tools/eot/simulate.py check
-# calibrate all presets with preflight off, on the 13 non-English languages
-eot livekit-plugins/livekit-plugins-gradium/tools/eot/simulate.py --scorer learned tune --joint
+# calibrate all presets with preflight off; the bundled presets were calibrated on all 14
+# languages (the bundled weights are trained on them); `--tag` ends the language list
+eot livekit-plugins/livekit-plugins-gradium/tools/eot/simulate.py --scorer learned \
+  --lang ar de en es fr hi id it ja ko nl pt tr zh --tag passive tune --joint
+eot livekit-plugins/livekit-plugins-gradium/tools/eot/simulate.py --scorer acoustic \
+  --lang ar de en es fr hi id it ja ko nl pt tr zh --tag passive tune --joint
 eot livekit-plugins/livekit-plugins-gradium/tools/eot/simulate.py --scorer fallback tune --joint
-# report the presets of the bundled weights on English (held out) and the other languages
+# then, preflight on: one `collect.py --mode machine --subset 60` recording per eager
+# threshold candidate and eagerness, `tune --from-recording` on each, keep the fastest
+# within budget (that is how the bundled presets were set)
+# report the presets of the bundled weights on English and the other languages
 eot livekit-plugins/livekit-plugins-gradium/tools/eot/simulate.py --scorer learned report --cohorts
 # PAUSED entry against the annotated silence onset
 eot livekit-plugins/livekit-plugins-gradium/tools/eot/simulate.py --scorer learned lag --preset balanced

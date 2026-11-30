@@ -9,6 +9,8 @@ This module has no network I/O.
 
 from __future__ import annotations
 
+import bisect
+import dataclasses
 import json
 import math
 import re
@@ -21,7 +23,7 @@ from typing import Any, Protocol
 
 from ..log import logger
 from .profiles import PresetTable
-from .signals import HORIZONS, Step, Word
+from .signals import HORIZONS, STEP_DURATION, Step, Word
 
 
 class Scorer(Protocol):
@@ -55,6 +57,16 @@ class Scorer(Protocol):
         """The turn was committed: per-turn context (words, pauses) starts over."""
         ...
 
+    def on_acoustic(self, score: float | None, audio_time: float) -> None:
+        """An acoustic end-of-turn score of the audio up to `audio_time`, or None when the
+        last one no longer holds from `audio_time` on (the speaker made a sound).
+
+        A score counts from the first step after `audio_time`; None from the first step
+        at or after it. The scorer does not care what produced the score; one whose
+        weights have no acoustic forests ignores it.
+        """
+        ...
+
 
 class FallbackScorer:
     """`min(p2, p3)`: the 2 s and 3 s horizons must both agree.
@@ -80,6 +92,9 @@ class FallbackScorer:
     def on_turn_end(self) -> None:
         pass
 
+    def on_acoustic(self, score: float | None, audio_time: float) -> None:
+        pass
+
 
 FORMAT_VERSION = 1
 """Version of the single weight set layout the tools write.
@@ -91,7 +106,13 @@ the behaviour they shipped with:
 - 1: one weight set, used for every language.
 - 2: one weight set per language, under `languages`, each laid out as a format 1 file
   without its `format` field. A language with no entry runs the fallback scorer.
+- 3: a format 1 file plus an `acoustic` object (`AcousticWeights`): the trees, head,
+  trigger and presets used when the acoustic model runs. Without it, the file behaves as
+  its format 1 part.
 """
+
+ACOUSTIC_FORMAT_VERSION = 3
+"""Version of the single weight set layout with acoustic forests."""
 
 PER_LANGUAGE_FORMAT_VERSION = 2
 """Version of the per-language layout the tools write."""
@@ -114,6 +135,7 @@ def _feature_names() -> tuple[str, ...]:
     names += [f"p{h}_{agg}{_WINDOW}" for agg in ("min", "mean") for h in range(len(HORIZONS))]
     names += ["since_word", "word_start_age", "n_words"]
     names += ["steps_since_flush"]
+    names += ["ac", "ac_age"]
     return tuple(names)
 
 
@@ -121,6 +143,10 @@ FEATURES: tuple[str, ...] = _feature_names()
 """Every feature `FeatureWindow` computes, in vector order. A weight set uses a subset."""
 
 _ZERO = (0.0,) * len(HORIZONS)
+ACOUSTIC_TIME_TOLERANCE = 0.004
+"""Tolerance when comparing a step's audio time with an acoustic event's. Steps fall on
+the 80 ms grid and acoustic events on the 10 ms grid, but the server computes
+`total_duration_s` in float32, which drifts by up to a millisecond over hours."""
 
 
 class FeatureWindow:
@@ -137,6 +163,9 @@ class FeatureWindow:
     - `steps_since_flush`: steps since the last flush, 0 when none is in effect. A flush
       stops being in effect when a word starting after it arrives (the speaker resumed)
       or the turn ends.
+    - `ac`: the acoustic score in effect (`on_acoustic`), 0 when none; `ac_age`: steps
+      between the audio it scored and this step, 0 when none. Only the `acoustic` trees
+      read them.
 
     This is feature set 1 (`_FEATURE_SETS`). Weights files in use were trained on these
     definitions, so they are frozen: a feature that must compute differently goes in a new
@@ -159,12 +188,29 @@ class FeatureWindow:
         self._n_words = 0
         self._last_arrival = 0.0
         self._last_start = 0.0
+        # acoustic events not yet in effect, by audio time: (audio time, score or None)
+        self._acoustic: list[tuple[float, float | None]] = []
+        self._ac: float | None = None
+        self._ac_time = 0.0
+        self._acoustic_applied = -math.inf
         self.vector: list[float] = [0.0] * len(FEATURES)
 
     @property
     def flushed(self) -> bool:
         """A flush was sent in the current pause and the speaker has not resumed."""
         return self._flush_time is not None
+
+    @property
+    def acoustic(self) -> bool:
+        """An acoustic score was in effect at the last step: from the step after the
+        audio it scored until the step that contains the end of that silence (a `None`
+        event), or a reset."""
+        return self._ac is not None
+
+    def on_acoustic(self, score: float | None, audio_time: float) -> None:
+        # a result can arrive after a later event (inference is slower than the energy
+        # trigger): keep them in audio-time order
+        bisect.insort(self._acoustic, (audio_time, score), key=lambda e: e[0])
 
     def on_turn_end(self) -> None:
         self._flush_time = None
@@ -206,6 +252,23 @@ class FeatureWindow:
         else:
             v.extend((_NO_WORD_AGE, _NO_WORD_AGE, 0.0))
         v.append(float(self._steps_since_flush))
+        acoustic = self._acoustic
+        while acoustic:
+            when, score = acoustic[0]
+            # a score describes audio up to `when`: it counts from the next step; the end
+            # of one counts from the step that contains it
+            tol = ACOUSTIC_TIME_TOLERANCE
+            if (t <= when + tol) if score is not None else (t < when - tol):
+                break
+            del acoustic[0]
+            if when < self._acoustic_applied:
+                continue  # older than an event already in effect
+            self._acoustic_applied = when
+            self._ac, self._ac_time = score, when
+        if self._ac is None:
+            v.extend((0.0, 0.0))
+        else:
+            v.extend((self._ac, float(round((t - self._ac_time) / STEP_DURATION))))
         self.vector = v
         return v
 
@@ -302,6 +365,47 @@ FEATURE_SET = 1
 
 
 @dataclass(frozen=True)
+class AcousticWeights:
+    """What a weight set needs to fuse an acoustic score (format 3, `acoustic`).
+
+    The acoustic model (`acoustic.py`) runs only when it loads; otherwise the weight set
+    scores with its format 1 trees and presets, unchanged.
+    """
+
+    encoder_sha256: str
+    """SHA-256 of the encoder file the head was trained on."""
+    trigger: str
+    """Version of the trigger (`acoustic.TRIGGER`) that chose the audio the head was
+    trained on."""
+    head_coef: tuple[float, ...]
+    """Logistic head over the encoder's embedding: coefficients, then intercept."""
+    head_intercept: float
+    presets: PresetTable
+    """The thresholds of each eagerness level, calibrated for the acoustic trees."""
+    fused: _Forest
+    """Steps with an acoustic score in effect and no flush."""
+    post_flush: _Forest
+    """Steps with an acoustic score in effect after a flush, until the speaker resumes."""
+
+    @classmethod
+    def from_dict(
+        cls, data: dict[str, Any], *, names: tuple[str, ...], delay: int
+    ) -> AcousticWeights:
+        coef = tuple(_finite(v) for v in data["head"]["coef"])
+        if not coef:
+            raise ValueError("acoustic head has no coefficients")
+        return cls(
+            encoder_sha256=str(data["encoder_sha256"]),
+            trigger=str(data["trigger"]),
+            head_coef=coef,
+            head_intercept=_finite(data["head"]["intercept"]),
+            presets=PresetTable.from_dict(data["presets"], delay_in_frames=delay),
+            fused=_Forest(data["sets"]["fused"], names),
+            post_flush=_Forest(data["sets"]["post_flush"], names),
+        )
+
+
+@dataclass(frozen=True)
 class Weights:
     """A validated weights file. Immutable, shared between scorers.
 
@@ -327,6 +431,8 @@ class Weights:
     """Steps after a flush, until the speaker resumes."""
     meta: dict[str, Any]
     """The file without its trees: training data description, hyper-parameters."""
+    acoustic: AcousticWeights | None = None
+    """The acoustic forests, head and presets of a format 3 file."""
 
 
 @dataclass(frozen=True)
@@ -418,6 +524,17 @@ def _parse_v1(data: dict[str, Any]) -> WeightsFile:
     return WeightsFile(shared=_weight_set(data), languages={})
 
 
+def _parse_v3(data: dict[str, Any]) -> WeightsFile:
+    base = _weight_set(data)
+    acoustic = AcousticWeights.from_dict(
+        data["acoustic"],
+        names=_FEATURE_SETS[base.feature_set].names,
+        delay=base.delay_in_frames,
+    )
+    meta = {k: v for k, v in base.meta.items() if k != "acoustic"}
+    return WeightsFile(shared=dataclasses.replace(base, acoustic=acoustic, meta=meta), languages={})
+
+
 def _parse_v2(data: dict[str, Any]) -> WeightsFile:
     entries = data["languages"]
     if not isinstance(entries, dict) or not entries:
@@ -438,19 +555,46 @@ def _parse_v2(data: dict[str, Any]) -> WeightsFile:
 
 # One parser per file layout. A new layout adds an entry; existing ones stay, so files
 # already deployed keep loading and keep their behaviour.
-_PARSERS: dict[int, Callable[[dict[str, Any]], WeightsFile]] = {1: _parse_v1, 2: _parse_v2}
+_PARSERS: dict[int, Callable[[dict[str, Any]], WeightsFile]] = {
+    1: _parse_v1,
+    2: _parse_v2,
+    3: _parse_v3,
+}
 
 
 class LearnedScorer:
-    """Gradient-boosted trees over `FeatureWindow`, one forest per flush state."""
+    """Gradient-boosted trees over `FeatureWindow`, one forest per flush state.
 
-    def __init__(self, weights: Weights) -> None:
+    With `acoustic`, the weight set's acoustic forests (`fused`, or their `post_flush`
+    after a flush) score the steps at which an acoustic score is in effect, and the
+    format 1 forests every other step: a stream on which the trigger never fires is
+    scored exactly as without the acoustic model. The caller passes `acoustic` only when
+    it runs the acoustic model the weights were trained with, and must then use
+    `presets`.
+    """
+
+    def __init__(self, weights: Weights, *, acoustic: bool = False) -> None:
+        if acoustic and weights.acoustic is None:
+            raise ValueError(f"weights {weights.name!r} have no acoustic forests")
         self._weights = weights
+        self._acoustic = weights.acoustic if acoustic else None
         self._window = _FEATURE_SETS[weights.feature_set].window()
 
     @property
     def name(self) -> str:
-        return self._weights.name
+        """The weights' name, suffixed `+acoustic` when the acoustic forests score:
+        thresholds tuned for one do not hold for the other."""
+        return self._weights.name + ("+acoustic" if self._acoustic is not None else "")
+
+    @property
+    def acoustic(self) -> AcousticWeights | None:
+        """The acoustic part of the weights, when it scores."""
+        return self._acoustic
+
+    @property
+    def presets(self) -> PresetTable:
+        """The presets calibrated for the trees that score."""
+        return (self._acoustic or self._weights).presets
 
     @property
     def weights(self) -> Weights:
@@ -465,9 +609,14 @@ class LearnedScorer:
         self._window.reset()
 
     def on_step(self, step: Step) -> float:
-        vector = self._window.on_step(step)
-        w = self._weights
-        return (w.post_flush if self._window.flushed else w.passive).predict(vector)
+        window = self._window
+        vector = window.on_step(step)
+        ac, w = self._acoustic, self._weights
+        if ac is None or not window.acoustic:
+            # without an acoustic score in effect (the trigger has not fired in this
+            # silence, or never fires, e.g. in steady noise): the format 1 trees
+            return (w.post_flush if window.flushed else w.passive).predict(vector)
+        return (ac.post_flush if window.flushed else ac.fused).predict(vector)
 
     def on_word(self, word: Word, audio_time: float) -> None:
         self._window.on_word(word, audio_time)
@@ -477,6 +626,10 @@ class LearnedScorer:
 
     def on_turn_end(self) -> None:
         self._window.on_turn_end()
+
+    def on_acoustic(self, score: float | None, audio_time: float) -> None:
+        if self._acoustic is not None:
+            self._window.on_acoustic(score, audio_time)
 
 
 _NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
@@ -533,6 +686,7 @@ def load_scorer(
     language: str | None = None,
     model: str | None = None,
     delay_in_frames: int | None = None,
+    acoustic: bool = False,
 ) -> Scorer:
     """Return the learned scorer for `weights`, or the fallback when it cannot be used.
 
@@ -547,6 +701,8 @@ def load_scorer(
             shifted.
         delay_in_frames: Model delay reported by the server. The weights must have
             been trained at this delay for their word-timing features to match.
+        acoustic: The caller runs the acoustic model: score with the weight set's
+            acoustic forests when it has them.
     """
     if weights is None:
         return FallbackScorer()
@@ -586,4 +742,4 @@ def load_scorer(
             delay_in_frames,
         )
         return FallbackScorer()
-    return LearnedScorer(loaded)
+    return LearnedScorer(loaded, acoustic=acoustic and loaded.acoustic is not None)

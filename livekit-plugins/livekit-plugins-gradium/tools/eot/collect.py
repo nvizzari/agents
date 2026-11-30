@@ -15,7 +15,8 @@ Modes:
   a `flush` is sent and no more audio goes out until `flushed` comes back. The flush
   therefore lands at the same audio position on every run.
 - `machine`: same lockstep pacing, but the plugin's own `TurnMachine` (with the profile
-  given by `--preset`, `--scorer` and `--set`) decides, and every
+  given by `--preset`, `--scorer` and `--set`; `--scorer acoustic` also runs the acoustic
+  model on the turn's audio, as the plugin does) decides, and every
   `SendFlush` it returns is sent for real: eager flushes and commit flushes alike. This
   is the only way to measure a profile with preflight on, because the steps after a
   flush differ from the passive stream. `simulate.py` replays these recordings through
@@ -59,16 +60,21 @@ import numpy as np  # noqa: E402
 from common import (  # noqa: E402
     FLUSH_SENT,
     LANGUAGES,
+    AcousticFeed,
     Driver,
     import_harness,
     iter_rows,
     load_api_key,
     parse_overrides,
     raw_path,
+    turn_acoustic,
+    turn_pcm,
+    turn_profile,
 )
 
+from livekit.plugins.gradium.stt_v2 import acoustic  # noqa: E402
 from livekit.plugins.gradium.stt_v2.machine import SendFlush, TurnMachine  # noqa: E402
-from livekit.plugins.gradium.stt_v2.profiles import TurnProfile, preset  # noqa: E402
+from livekit.plugins.gradium.stt_v2.profiles import TurnProfile  # noqa: E402
 from livekit.plugins.gradium.stt_v2.scorer import (  # noqa: E402
     LearnedScorer,
     Weights,
@@ -190,10 +196,18 @@ class EagerFlushPolicy:
 
 
 class MachinePolicy:
-    """The plugin's `TurnMachine`: the `machine` collection mode."""
+    """The plugin's `TurnMachine`: the `machine` collection mode.
 
-    def __init__(self, profile: TurnProfile) -> None:
+    With `acoustic` (the turn's scored acoustic events, `common.turn_acoustic`), the
+    scorer runs its acoustic trees and each event reaches the machine before the step it
+    precedes, as in the plugin, which sends the audio a round trip ahead of the steps.
+    """
+
+    def __init__(
+        self, profile: TurnProfile, acoustic: Sequence[tuple[float, float | None]] | None = None
+    ) -> None:
         self._profile = profile
+        self._acoustic = AcousticFeed(acoustic) if acoustic is not None else None
         self.machine: TurnMachine | None = None
 
     def on_message(self, data: dict[str, Any]) -> Sequence[int]:
@@ -208,8 +222,18 @@ class MachinePolicy:
                 self._profile.weights,
                 model=str(data.get("model_ext") or ""),
                 delay_in_frames=int(data["delay_in_frames"]),
+                acoustic=self._acoustic is not None,
             )
+            if self._acoustic is not None and not (
+                isinstance(scorer, LearnedScorer) and scorer.acoustic is not None
+            ):
+                raise RuntimeError(f"no acoustic trees for this server: {scorer.name}")
             self.machine = TurnMachine(self._profile, scorer)
+        if isinstance(sig, Step) and self._acoustic is not None:
+            for when, score in self._acoustic.due(sig.audio_time):
+                if score is not None:
+                    self.machine.on_acoustic_request(when)
+                self.machine.on_acoustic(score, when)
         actions = self.machine.on_signal(sig)
         return [a.flush_id for a in actions if isinstance(a, SendFlush)]
 
@@ -312,9 +336,13 @@ class Job:
     delay_in_frames: int = DEFAULT_DELAY_IN_FRAMES
     noise: str | None = None
     snr_db: float | None = None
+    acoustic: bool = False
+    """Machine mode: run the acoustic model too."""
 
     def describe(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
+        if self.acoustic:
+            out["acoustic"] = True
         if self.settings is not None:
             out.update(asdict(self.settings))
         if self.weights is not None and self.mode == "flush":
@@ -334,19 +362,9 @@ def load_audio(
     row: dict[str, Any], job: Job, babble: noise.BabbleBed | None
 ) -> tuple[bytes, float]:
     """The turn's PCM, byte-identical to an eot-bench run unless noise is mixed in."""
-    import_harness()
-    from eot_harness.streaming_stt import pcm16le_bytes, prepare_pcm16_audio
-
-    pcm, audio_s = prepare_pcm16_audio(row, sample_rate=SAMPLE_RATE)
-    if job.noise is None:
-        return pcm, audio_s
-    assert job.snr_db is not None
-    audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32767.0
-    bed = noise.noise_for(job.noise, str(row["id"]), len(audio), babble=babble)
-    mixed = noise.mix(
-        audio, row["silence_spans"], noise=bed, snr_db=job.snr_db, sample_rate=SAMPLE_RATE
-    )
-    return pcm16le_bytes(mixed), audio_s
+    spec = None if job.noise is None else {"kind": job.noise, "snr_db": job.snr_db}
+    pcm = turn_pcm(row, spec, babble)
+    return pcm.tobytes(), len(pcm) / SAMPLE_RATE
 
 
 async def replay_turn(
@@ -380,7 +398,12 @@ async def replay_turn(
             await replay.lockstep(EagerFlushPolicy(job.weights, job.settings), job.settings.lead)
         else:
             assert job.profile is not None
-            await replay.lockstep(MachinePolicy(job.profile), job.lead)
+            events = None
+            if job.acoustic:
+                events = await asyncio.to_thread(
+                    turn_acoustic, np.frombuffer(pcm, dtype=np.int16), acoustic_model(job.profile)
+                )
+            await replay.lockstep(MachinePolicy(job.profile, events), job.lead)
     return {
         "id": row["id"],
         "language": lang,
@@ -391,6 +414,16 @@ async def replay_turn(
         "ready": replay.ready,
         "messages": replay.messages,
     }
+
+
+def acoustic_model(profile: TurnProfile) -> acoustic.AcousticModel:
+    """The acoustic model of the profile's weights, as the plugin loads it."""
+    assert profile.weights is not None
+    weights = load_weights(profile.weights)
+    model = acoustic.load_model(weights.acoustic) if weights.acoustic is not None else None
+    if model is None:
+        raise SystemExit(f"{weights.name}: no acoustic model can run (see the log)")
+    return model
 
 
 def subset_ids(lang: str, n: int, *, exclude: frozenset[str] = frozenset()) -> list[str]:
@@ -507,7 +540,7 @@ def main() -> None:
         help="model delay sent in the setup (machine mode: the profile's)",
     )
     ap.add_argument("--preset", default="balanced", help="machine mode: eagerness")
-    ap.add_argument("--scorer", default="learned", choices=("learned", "fallback"))
+    ap.add_argument("--scorer", default="learned", choices=("learned", "acoustic", "fallback"))
     ap.add_argument("--set", nargs="*", default=[], metavar="KNOB=VALUE")
     args = ap.parse_args()
 
@@ -534,8 +567,8 @@ def main() -> None:
             ),
         )
     elif args.mode == "machine":
-        profile = preset(args.preset, parse_overrides(args.set), scorer=args.scorer)
-        job = dataclasses.replace(job, profile=profile)
+        profile = turn_profile(args.scorer, args.preset, parse_overrides(args.set))
+        job = dataclasses.replace(job, profile=profile, acoustic=args.scorer == "acoustic")
     tag = args.tag or args.mode + (f"-{args.noise}{args.snr:g}" if args.noise else "")
     for lang in args.lang:
         asyncio.run(

@@ -65,6 +65,7 @@ class FakeScorer:
         self.steps = 0
         self.flushes = 0
         self.turn_ends = 0
+        self.acoustic: list[tuple[float | None, float]] = []
 
     def reset(self) -> None:
         pass
@@ -81,6 +82,9 @@ class FakeScorer:
 
     def on_turn_end(self) -> None:
         self.turn_ends += 1
+
+    def on_acoustic(self, score: float | None, audio_time: float) -> None:
+        self.acoustic.append((score, audio_time))
 
 
 class Driver:
@@ -202,6 +206,79 @@ def test_predictor_ends_the_turn_at_the_deciding_step() -> None:
     assert scorer.flushes == 1
     predictor.on_turn_closed()
     assert predictor.state is p.TurnState.IDLE
+
+
+class _Predictor:
+    """An `EndOfTurnPredictor` over `FakeScorer`, fed one 80 ms step at a time."""
+
+    def __init__(self) -> None:
+        self.scorer = FakeScorer()
+        self.predictor = p.EndOfTurnPredictor(PROFILE, self.scorer)
+        self.t = 0.0
+
+    def step(self, score: float) -> p.Decision | None:
+        self.t = round(self.t + signals.STEP_DURATION, 6)
+        return self.predictor.on_step(signals.Step(self.t, (score, score, score, score)))
+
+    def paused_long_enough(self) -> _Predictor:
+        """A turn, then a pause past `min_silence`, still below the eager score."""
+        self.step(SPEECH)
+        self.predictor.on_word(signals.Word("hi", self.t))
+        for _ in range(4):
+            self.step(HOLD)
+        assert self.predictor.state is p.TurnState.PAUSED
+        return self
+
+
+def test_overdue_acoustic_score_holds_decisions_for_two_steps_at_most() -> None:
+    # The simulator and the training tables read an acoustic score from the step after
+    # its audio. Live, a slower inference must not let the predictor flush or commit on
+    # a score that lacks it, nor stall the turn: it waits `ACOUSTIC_WAIT_STEPS` steps,
+    # then decides without it and drops the late result.
+    d = _Predictor().paused_long_enough()
+    requested = d.t
+    d.predictor.on_acoustic_request(requested)
+    held = [d.step(LIKELY) for _ in range(p.ACOUSTIC_WAIT_STEPS)]
+    assert held == [None] * p.ACOUSTIC_WAIT_STEPS
+    assert isinstance(d.step(LIKELY), p.Eager)
+    d.predictor.on_acoustic(0.9, requested)
+    assert d.scorer.acoustic == []
+
+
+def test_steps_held_for_an_acoustic_score_still_break_a_confirmation_run() -> None:
+    # `confirm_steps` asks for that many consecutive steps at the commit threshold. A
+    # low step on which the predictor waited for an acoustic score is still a step: it
+    # must end the run, or two high steps around a dip would commit the turn.
+    d = _Predictor().paused_long_enough()
+    d.predictor.profile = dataclasses.replace(PROFILE, confirm_steps=2)
+    assert isinstance(d.step(LIKELY), p.Eager)
+    assert d.step(END) is None  # one confirming step
+    d.predictor.on_acoustic_request(d.t)
+    assert [d.step(HOLD) for _ in range(p.ACOUSTIC_WAIT_STEPS)] == [None, None]
+    assert d.step(END) is None  # a new run starts here
+    assert isinstance(d.step(END), p.EndOfTurn)
+
+
+def test_acoustic_score_in_before_the_next_step_delays_nothing() -> None:
+    # A replay delivers every result before the next step: the predictor must then decide
+    # at exactly the steps it would without the wait, so replays match training.
+    d = _Predictor().paused_long_enough()
+    t = d.t
+    d.predictor.on_acoustic_request(t)
+    d.predictor.on_acoustic(0.9, t)
+    assert isinstance(d.step(LIKELY), p.Eager)
+    assert d.scorer.acoustic == [(0.9, t)]
+
+
+def test_acoustic_result_from_the_previous_connection_is_dropped() -> None:
+    # The audio clock restarts with each connection: a score computed on the old one
+    # describes other audio and must not reach the scorer of the new one, even when the
+    # turn carries over.
+    d = _Predictor().paused_long_enough()
+    d.predictor.on_acoustic_request(d.t)
+    d.predictor.reset(keep_turn=True)
+    d.predictor.on_acoustic(0.9, d.t)
+    assert d.scorer.acoustic == []
 
 
 # ---------------------------------------------------------------------------
@@ -517,6 +594,15 @@ class AwaitFlush:
     """Script marker: wait for the client's next flush and answer it with `flushed`."""
 
 
+class Gate:
+    """Script marker: hold the script until `release` is set. `reached` is set once the
+    client has handled every frame before the gate."""
+
+    def __init__(self) -> None:
+        self.reached = asyncio.Event()
+        self.release = asyncio.Event()
+
+
 class Server:
     """Frame builders for the scripted Gradium server; `t` is the audio clock."""
 
@@ -560,7 +646,7 @@ class FakeWebSocket:
     """Replays a script of server frames, reacting to the client's flush and EOS.
 
     Script items: a dict is sent as a TEXT frame, a str as a raw TEXT frame, `AwaitFlush`
-    waits for a client flush and answers it, and the int `close_code` closes the socket.
+    waits for a client flush and answers it, a `Gate` holds the script, and the int `close_code` closes the socket.
     Once the script is exhausted, every client flush is answered at once and the
     client's end_of_stream gets the server's end_of_stream and a normal close.
     """
@@ -585,7 +671,10 @@ class FakeWebSocket:
         while not self._out:
             if self._script:
                 item = self._script.popleft()
-                if isinstance(item, AwaitFlush):
+                if isinstance(item, Gate):
+                    item.reached.set()
+                    await item.release.wait()
+                elif isinstance(item, AwaitFlush):
                     flush = await self._client.get()
                     assert flush["type"] == "flush", flush
                     self._text({"type": "flushed", "flush_id": flush["flush_id"]})
@@ -912,6 +1001,53 @@ async def test_drain_collects_words_without_sending_a_new_flush() -> None:
     assert not ws.sent_of("flush")
 
 
+class _FailingDrainSocket(FakeWebSocket):
+    """Answers the client's end_of_stream with a close and no end_of_stream, or, with
+    `close_code=None`, not at all."""
+
+    def __init__(self, script: Sequence[Any], *, close_code: int | None) -> None:
+        super().__init__(script, close_code=close_code or 1000)
+        self._answer = close_code
+
+    async def send_str(self, data: str) -> None:
+        msg = json.loads(data)
+        if msg["type"] != "end_of_stream":
+            await super().send_str(data)
+            return
+        self.sent.append(msg)
+        if self._answer is not None:
+            self._out.append(_Msg(aiohttp.WSMsgType.CLOSE, self._answer))
+
+
+@pytest.mark.parametrize(
+    ("close_code", "error"),
+    [(1000, None), (1011, "closed while draining"), (None, "did not end the session in time")],
+)
+async def test_draining_that_loses_words_is_an_error(
+    close_code: int | None, error: str | None
+) -> None:
+    # A server failure after the client's end_of_stream, a close or no answer at all,
+    # loses the words the model still held. The session must hear about it as an error,
+    # as for a failure mid-stream, instead of a normal end with a truncated transcript.
+    # The words received before still reach the final, and the turn still ends.
+    srv = Server()
+    ws = _FailingDrainSocket(
+        [srv.ready(), *srv.steps(SPEECH, 2), *srv.word("hello", 0.0, 0.3)], close_code=close_code
+    )
+    _, stream, _ = make_stream(ws)
+    stream.push_frame(audio_frame())
+    events = await collect(stream, until=is_type(SpeechEventType.INTERIM_TRANSCRIPT))
+    stream.end_input()
+    if error is not None:
+        with pytest.raises((APIConnectionError, APIStatusError), match=error):
+            async for ev in stream:
+                events.append(ev)
+    else:
+        events += await collect(stream)
+    assert texts(events, SpeechEventType.FINAL_TRANSCRIPT) == ["hello"]
+    assert events[-1].type == SpeechEventType.END_OF_SPEECH
+
+
 @pytest.mark.parametrize("language", ["en", "ja-JP", "any", "not-a-language"])
 async def test_language_reaches_the_server_as_given(language: str) -> None:
     # The server owns the list of languages: the hint is sent untouched, so a new server
@@ -946,6 +1082,41 @@ async def test_api_host_selects_the_websocket_url(monkeypatch: pytest.MonkeyPatc
         STTv2(api_key="test-key", gradium_api="wss://api.gradium.ai/api/speech/asr")
 
 
+async def test_stream_scores_the_audio_it_sends_with_the_acoustic_model() -> None:
+    # With the acoustic extra, the stream must run the trigger on exactly the audio it
+    # sends, on the connection's audio clock, and hand the machine a score stamped with
+    # the time the silence fired: the training tables assume that clock.
+    import numpy as np
+
+    from livekit.plugins.gradium.stt_v2 import acoustic
+    from livekit.plugins.gradium.stt_v2.scorer import load_weights
+
+    if not acoustic.runtime_available():
+        pytest.skip("the acoustic extra is not installed")
+
+    ws = FakeWebSocket([Server.ready(load_weights("default").model), *Server.word("ok", 0.0, 0.2)])
+    _, stream, _ = make_stream(ws, pinned=False)
+    reported: list[tuple[float | None, float]] = []
+    stream.machine.on_acoustic = lambda score, t: reported.append((score, t))  # type: ignore[method-assign]
+    async with stream:
+        await collect(stream, until=is_type(SpeechEventType.INTERIM_TRANSCRIPT))
+        tone = (8000 * np.sin(2 * np.pi * 220 * np.arange(SAMPLE_RATE) / SAMPLE_RATE)).astype(
+            np.int16
+        )
+        pcm = np.concatenate((tone, np.zeros(1920 * 8 - len(tone) % 1920, np.int16)))
+        for i in range(0, len(pcm), 1920):
+            frame = rtc.AudioFrame(pcm[i : i + 1920].tobytes(), SAMPLE_RATE, 1, 1920)
+            stream.push_frame(frame)
+        # the clock is virtual but inference runs on a real thread: wait for the task
+        while len(ws.sent_of("audio")) < len(pcm) // 1920:
+            await asyncio.sleep(0.01)
+        await asyncio.gather(*stream._acoustic_tasks)
+    assert len(reported) == 1
+    score, t = reported[0]
+    assert t == pytest.approx(1.2)
+    assert score is not None and 0.0 <= score <= 1.0
+
+
 @pytest.mark.parametrize(
     ("model_matches", "delay_matches"), [(True, True), (False, True), (True, False)]
 )
@@ -968,12 +1139,20 @@ async def test_thresholds_follow_the_scorer_that_loaded(
     stream.push_frame(audio_frame())
     await collect(stream, until=is_type(SpeechEventType.INTERIM_TRANSCRIPT))
     learned = model_matches and delay_matches
-    kind = "learned" if learned else "fallback"
-    assert isinstance(stream.machine.scorer, LearnedScorer) is learned
-    assert stream.machine.profile == preset("prudent", scorer=kind)
+    scorer = stream.machine.scorer
+    assert isinstance(scorer, LearnedScorer) is learned
+
+    def expected(eagerness: Any) -> TurnProfile:
+        # a learned scorer's presets are those of the trees that score (format 1, or the
+        # acoustic ones when the acoustic model runs)
+        if isinstance(scorer, LearnedScorer):
+            return scorer.presets.profile(eagerness, {}, weights="default")
+        return preset(eagerness, scorer="fallback")
+
+    assert stream.machine.profile == expected("prudent")
     # a turn knob update keeps the thresholds of the scorer in use
     stream.update_options(eagerness="responsive")
-    assert stream.machine.profile == preset("responsive", scorer=kind)
+    assert stream.machine.profile == expected("responsive")
     await stream.aclose()
 
 
@@ -984,6 +1163,8 @@ async def test_stream_runs_the_presets_of_its_weights_file(tmp_path: Any) -> Non
 
     data = json.loads((WEIGHTS_DIR / "default.json").read_text())
     data["presets"]["balanced"]["commit_threshold"] = 0.97
+    if "acoustic" in data:  # the presets of the acoustic trees, when the model runs
+        data["acoustic"]["presets"]["balanced"]["commit_threshold"] = 0.97
     path = tmp_path / "pinned.json"
     path.write_text(json.dumps(data))
     ws = FakeWebSocket([Server.ready(load_weights("default").model), *Server.word("ok", 0.0, 0.2)])
@@ -992,6 +1173,105 @@ async def test_stream_runs_the_presets_of_its_weights_file(tmp_path: Any) -> Non
     async with stream:
         await collect(stream, until=is_type(SpeechEventType.INTERIM_TRANSCRIPT))
         assert stream.machine.profile.commit_threshold == 0.97
+
+
+# loading the weights runs in a thread: on virtual time the clock would jump past the
+# scripted server's liveness timeout while the script is held
+@pytest.mark.real_time
+async def test_weights_update_mid_turn_takes_effect_when_the_turn_ends() -> None:
+    # The scorer in use holds the turn's context: its feature history, and whether a
+    # flush was sent. A new scorer swapped in mid-turn scores the rest of the turn
+    # without it (after a flush, with the forest for unflushed steps), so the update
+    # must wait for the turn to end.
+    from livekit.plugins.gradium.stt_v2.scorer import FallbackScorer, LearnedScorer, load_weights
+
+    srv = Server()
+    hold = Gate()
+    script = [
+        srv.ready(load_weights("default").model),
+        *srv.steps(SPEECH, 2),
+        *srv.word("hello", 0.1, 0.4),
+        hold,
+        *srv.steps(HOLD),
+        *srv.steps(LIKELY, 2),
+        AwaitFlush(),
+        *srv.steps(END),
+    ]
+    _, stream, _ = make_stream(FakeWebSocket(script))  # PROFILE pins the fallback
+    async with stream:
+        await collect(stream, until=is_type(SpeechEventType.INTERIM_TRANSCRIPT))
+        stream.update_options(weights="default")
+        await stream._scorer_task
+        assert isinstance(stream.machine.scorer, FallbackScorer)
+        hold.release.set()
+        await collect(stream, until=is_type(SpeechEventType.END_OF_SPEECH))
+        assert isinstance(stream.machine.scorer, LearnedScorer)
+
+
+def test_overrides_must_hold_for_every_scorer_the_weights_can_run() -> None:
+    # Whether the acoustic model runs depends on what is installed, and its trees have
+    # their own presets. Overrides that break those presets must be rejected when the
+    # stream is configured, on every machine, not when the server's `ready` loads the
+    # acoustic scorer: the stream would fail there and retry forever.
+    from livekit.plugins.gradium import STTv2
+
+    with pytest.raises(ValueError, match="resume_threshold must be below"):
+        # below the Gradium-only `balanced` pause threshold (0.25), above the acoustic
+        # one (0.15)
+        STTv2(api_key="test-key", overrides={"resume_threshold": 0.2})
+
+
+async def test_update_that_changes_the_scorer_is_checked_against_the_new_one() -> None:
+    # Switching to the fallback with an override that only the fallback's presets accept
+    # must apply: validating it against the scorer being replaced rejected a valid update
+    # after it had already been half applied.
+    from livekit.plugins.gradium.stt_v2.scorer import FallbackScorer, LearnedScorer, load_weights
+
+    gate = Gate()  # no turn open: the new scorer is installed at once
+    ws = FakeWebSocket([Server.ready(load_weights("default").model), gate])
+    _, stream, _ = make_stream(ws, pinned=False)
+    async with stream:
+        await gate.reached.wait()
+        assert isinstance(stream.machine.scorer, LearnedScorer)
+        # above every learned `balanced` pause threshold, below the fallback's (0.3)
+        stream.update_options(weights=None, overrides={"resume_threshold": 0.28})
+        await stream._scorer_task
+        assert isinstance(stream.machine.scorer, FallbackScorer)
+        assert stream.machine.profile.resume_threshold == 0.28
+
+
+# the reload reads the file in a thread: on virtual time the clock would jump past the
+# scripted server's liveness timeout meanwhile
+@pytest.mark.real_time
+async def test_rewritten_weights_file_is_reloaded_by_an_update(tmp_path: Any) -> None:
+    # A weights file rewritten at the same path is a new detector version. An update
+    # must load it into running streams, trees and presets together, as new streams
+    # do; keying the loaded scorer on the path alone kept the old one.
+    import os
+
+    from livekit.plugins.gradium.stt_v2.scorer import WEIGHTS_DIR, load_weights
+
+    def write(commit: float) -> None:
+        data = json.loads((WEIGHTS_DIR / "default.json").read_text())
+        for presets in (data["presets"], data.get("acoustic", {}).get("presets", {})):
+            if presets:
+                presets["balanced"]["commit_threshold"] = commit
+        path.write_text(json.dumps(data))
+
+    path = tmp_path / "tuned.json"
+    write(0.97)
+    gate = Gate()  # no turn open: the new scorer is installed at once
+    ws = FakeWebSocket([Server.ready(load_weights("default").model), gate])
+    _, stream, _ = make_stream(ws, pinned=False, weights=path)
+    async with stream:
+        await gate.reached.wait()
+        assert stream.machine.profile.commit_threshold == 0.97
+        write(0.98)
+        mtime = path.stat().st_mtime_ns + 1_000_000  # filesystems with coarse mtimes
+        os.utime(path, ns=(mtime, mtime))
+        stream.update_options(weights=path)
+        await stream._scorer_task
+        assert stream.machine.profile.commit_threshold == 0.98
 
 
 async def test_stream_scores_with_the_weight_set_of_its_language(tmp_path: Any) -> None:
@@ -1027,16 +1307,21 @@ async def test_stream_scores_with_the_weight_set_of_its_language(tmp_path: Any) 
         assert stream.machine.profile.commit_threshold == 0.97
 
 
-@pytest.mark.parametrize(("tuned_for", "warns"), [("gradium-eot-xling-v1", False), ("other", True)])
+@pytest.mark.parametrize(("tuned_for", "warns"), [(None, False), ("other", True)])
 async def test_threshold_overrides_tuned_for_another_scorer_are_reported(
-    tuned_for: str, warns: bool, caplog: pytest.LogCaptureFixture
+    tuned_for: str | None, warns: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     # A threshold override is a score of the scorer it was tuned against. When the user
-    # says which one, and another scorer runs (new weights, or the fallback), the stream
-    # must say the override no longer means the same instead of applying it silently.
+    # says which one, and another scorer runs (new weights, the acoustic trees, or the
+    # fallback), the stream must say the override no longer means the same instead of
+    # applying it silently.
     from livekit.plugins.gradium.stt_v2.scorer import load_weights
+    from livekit.plugins.gradium.stt_v2.stt import _load_scorer
 
-    ws = FakeWebSocket([Server.ready(load_weights("default").model), *Server.word("ok", 0.0, 0.2)])
+    weights = load_weights("default")
+    if tuned_for is None:  # the scorer this environment runs: with or without acoustics
+        tuned_for = _load_scorer("default", "en", weights.model, weights.delay_in_frames)[0].name
+    ws = FakeWebSocket([Server.ready(weights.model), *Server.word("ok", 0.0, 0.2)])
     _, stream, _ = make_stream(
         ws,
         pinned=False,

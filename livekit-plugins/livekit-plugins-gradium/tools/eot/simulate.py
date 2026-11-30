@@ -73,10 +73,13 @@ from common import (  # noqa: E402
     DATA_DIR,
     FLUSH_SENT,
     LANGUAGES,
+    AcousticFeed,
+    acoustic_events,
     iter_rows,
     parse_overrides,
     raw_path,
     read_records,
+    turn_profile,
 )
 
 from livekit.plugins.gradium.stt_v2.machine import (  # noqa: E402
@@ -87,10 +90,7 @@ from livekit.plugins.gradium.stt_v2.machine import (  # noqa: E402
     TurnMachine,
     TurnState,
 )
-from livekit.plugins.gradium.stt_v2.profiles import (  # noqa: E402
-    TurnProfile,
-    preset,
-)
+from livekit.plugins.gradium.stt_v2.profiles import TurnProfile  # noqa: E402
 from livekit.plugins.gradium.stt_v2.scorer import (  # noqa: E402
     FallbackScorer,
     FeatureWindow,
@@ -138,6 +138,23 @@ class Turn:
     """The recording sent flushes for real (`--mode machine` or `flush`)."""
     source: str = ""
     """The recording's tag: noisy variants of a turn share its id, not its stream."""
+    acoustic: list[tuple[float, float | None]] = field(default_factory=list)
+    """Acoustic events on the turn's audio, scored by the weights' head (`--scorer
+    acoustic`); see `common.Driver`."""
+
+
+def attach_acoustic(turns: Sequence[Turn], weights: Weights) -> None:
+    """Score each turn's acoustic events with the head of `weights`, as the plugin does."""
+    if weights.acoustic is None:
+        raise SystemExit(f"weights {weights.name!r} have no acoustic trees")
+    coef = np.asarray(weights.acoustic.head_coef)
+    for tag in {t.source for t in turns}:
+        group = [t for t in turns if t.source == tag]
+        events = acoustic_events(tag, sorted({t.language for t in group}))
+        z = events.embeddings.astype(np.float64) @ coef + weights.acoustic.head_intercept
+        scores = 1.0 / (1.0 + np.exp(-np.clip(z, -50, 50)))
+        for t in group:
+            t.acoustic = events.scored(t.id, scores)
 
 
 def load_spans(langs: Iterable[str]) -> dict[str, list[dict[str, Any]]]:
@@ -202,25 +219,28 @@ class CachedScorer:
     to running `LearnedScorer` throughout; `simulate.py check` verifies it.
     """
 
-    def __init__(self, weights: Weights, cache: list[float]) -> None:
+    def __init__(self, weights: Weights, cache: list[float], *, acoustic: bool) -> None:
         self._weights = weights
+        self._acoustic = weights.acoustic if acoustic else None
         self._cache = cache
         self._k = 0
-        self._log: list[tuple[Any, float | None]] = []
+        self._log: list[tuple[str, Any, Any]] = []
         self._window: FeatureWindow | None = None
 
     @property
     def name(self) -> str:
-        return self._weights.name
+        return self._weights.name + ("+acoustic" if self._acoustic is not None else "")
 
     def _go_live(self) -> FeatureWindow:
         if self._window is None:
             window = FeatureWindow()
-            for obj, at in self._log:
-                if at is None:
-                    window.on_step(obj)
+            for kind, a, b in self._log:
+                if kind == "step":
+                    window.on_step(a)
+                elif kind == "word":
+                    window.on_word(a, b)
                 else:
-                    window.on_word(obj, at)
+                    window.on_acoustic(a, b)
             self._window = window
             self._log = []
         return self._window
@@ -232,9 +252,11 @@ class CachedScorer:
         window = self._window
         if window is not None:
             vector = window.on_step(step)
-            w = self._weights
+            ac, w = self._acoustic, self._weights
+            if ac is not None and window.acoustic:
+                return (ac.post_flush if window.flushed else ac.fused).predict(vector)
             return (w.post_flush if window.flushed else w.passive).predict(vector)
-        self._log.append((step, None))
+        self._log.append(("step", step, None))
         score = self._cache[self._k]
         self._k += 1
         return score
@@ -243,7 +265,7 @@ class CachedScorer:
         if self._window is not None:
             self._window.on_word(word, audio_time)
         else:
-            self._log.append((word, audio_time))
+            self._log.append(("word", word, audio_time))
 
     def on_flush(self) -> None:
         self._go_live().on_flush()
@@ -251,16 +273,29 @@ class CachedScorer:
     def on_turn_end(self) -> None:
         self._go_live().on_turn_end()
 
+    def on_acoustic(self, score: float | None, audio_time: float) -> None:
+        if self._acoustic is None:
+            return
+        if self._window is not None:
+            self._window.on_acoustic(score, audio_time)
+        else:
+            self._log.append(("acoustic", score, audio_time))
 
-def pristine_scores(turn: Turn, weights: Weights, warmup_steps: int) -> list[float]:
+
+def pristine_scores(
+    turn: Turn, weights: Weights, warmup_steps: int, *, acoustic: bool
+) -> list[float]:
     """Learned scores the machine would read on `turn` before any flush or turn end."""
-    scorer = LearnedScorer(weights)
+    scorer = LearnedScorer(weights, acoustic=acoustic)
     out: list[float] = []
     steps = 0
     audio_time = 0.0
+    feed = AcousticFeed(turn.acoustic)
     for sig in turn.stream:
         if isinstance(sig, Step):
             audio_time = sig.audio_time
+            for when, score in feed.due(audio_time):
+                scorer.on_acoustic(score, when)
             steps += 1
             if steps > warmup_steps:
                 out.append(scorer.on_step(sig))
@@ -272,13 +307,16 @@ def pristine_scores(turn: Turn, weights: Weights, warmup_steps: int) -> list[flo
 class ScorerFactory:
     """Builds the scorer for a profile, with the score cache for the learned one."""
 
-    def __init__(self, weights: Weights | None) -> None:
+    def __init__(self, weights: Weights | None, *, acoustic: bool = False) -> None:
         self.weights = weights
+        self.acoustic = acoustic
         self._cache: dict[tuple[str, str, int], list[float]] = {}
 
     @property
     def kind(self) -> str:
-        return "learned" if self.weights is not None else "fallback"
+        if self.weights is None:
+            return "fallback"
+        return "acoustic" if self.acoustic else "learned"
 
     def warm(self, turns: Iterable[Turn], warmup_steps: int) -> None:
         """Fill the cache before forking workers, so they share it."""
@@ -287,19 +325,21 @@ class ScorerFactory:
         for t in turns:
             if not t.lockstep and (t.source, t.id, warmup_steps) not in self._cache:
                 self._cache[(t.source, t.id, warmup_steps)] = pristine_scores(
-                    t, self.weights, warmup_steps
+                    t, self.weights, warmup_steps, acoustic=self.acoustic
                 )
 
     def __call__(self, turn: Turn, profile: TurnProfile) -> Scorer:
         if self.weights is None:
             return FallbackScorer()
         if turn.lockstep:
-            return LearnedScorer(self.weights)
+            return LearnedScorer(self.weights, acoustic=self.acoustic)
         key = (turn.source, turn.id, profile.warmup_steps)
         cache = self._cache.get(key)
         if cache is None:
-            cache = self._cache[key] = pristine_scores(turn, self.weights, profile.warmup_steps)
-        return CachedScorer(self.weights, cache)
+            cache = self._cache[key] = pristine_scores(
+                turn, self.weights, profile.warmup_steps, acoustic=self.acoustic
+            )
+        return CachedScorer(self.weights, cache, acoustic=self.acoustic)
 
 
 # --- one turn -------------------------------------------------------------------------
@@ -402,9 +442,15 @@ def simulate(
             pause_flush_t = None
             preflight_this_pause = False
 
+    acoustic = AcousticFeed(turn.acoustic)
     for i, item in enumerate(stream):
         if i in consumed:
             continue
+        if isinstance(item, Step):
+            for when, score in acoustic.due(item.audio_time):
+                if score is not None:
+                    machine.on_acoustic_request(when)
+                machine.on_acoustic(score, when)
         if isinstance(item, tuple):
             # lockstep recording: the flush the recorded machine sent here
             if expected_flushes and expected_flushes[0] == item[1]:
@@ -764,7 +810,27 @@ TUNE_GRID: dict[str, list[Any]] = {
 
 
 def _weights_for(kind: str) -> Weights | None:
-    return load_weights("default") if kind == "learned" else None
+    return load_weights("default") if kind in ("learned", "acoustic") else None
+
+
+def _factory(kind: str) -> ScorerFactory:
+    return ScorerFactory(_weights_for(kind), acoustic=kind == "acoustic")
+
+
+def _turns(tag: str, langs: Iterable[str], kind: str) -> list[Turn]:
+    """`load_turns`, with the acoustic events scored when the acoustic trees run."""
+    turns = load_turns(tag, langs)
+    if kind == "acoustic":
+        weights = _weights_for(kind)
+        assert weights is not None
+        attach_acoustic(turns, weights)
+    return turns
+
+
+def _recorded_kind(profile: TurnProfile, args: argparse.Namespace) -> str:
+    """The scorer of a recording made by the plugin's machine: the fallback when its
+    profile had no weights, else the one asked for (`learned` or `acoustic`)."""
+    return "fallback" if not profile.weights else args.scorer
 
 
 def _fmt(s: Summary) -> str:
@@ -794,18 +860,16 @@ def _dump(name: str, payload: Any) -> Path:
 
 
 def _base_profile(args: argparse.Namespace, eagerness: str = "balanced") -> TurnProfile:
-    return preset(
-        eagerness,  # type: ignore[arg-type]
-        parse_overrides(args.set) if getattr(args, "set", None) else None,  # type: ignore[arg-type]
-        scorer=args.scorer,
-    )
+    overrides = parse_overrides(args.set) if getattr(args, "set", None) else None
+    profile: TurnProfile = turn_profile(args.scorer, eagerness, overrides)
+    return profile
 
 
 def cmd_lag(args: argparse.Namespace) -> None:
-    factory = ScorerFactory(_weights_for(args.scorer))
+    factory = _factory(args.scorer)
     profile = _base_profile(args, args.preset)
     for name, langs in (("non-English", NON_EN), ("English", ("en",))):
-        turns = load_turns(args.tag, langs)
+        turns = _turns(args.tag, langs, args.scorer)
         scores = run(turns, profile, factory)
         out = {}
         for label in ("hold", "eot"):
@@ -857,14 +921,14 @@ def _recorded_profile(tag: str, langs: Sequence[str]) -> TurnProfile:
 
 def cmd_tune(args: argparse.Namespace) -> None:
     langs = args.lang or NON_EN
-    # several recordings, comma-separated, are pooled (e.g. every noise condition)
-    turns = [t for tag in args.tag.split(",") for t in load_turns(tag, langs)]
-    print(f"tuning on {len(turns)} turns ({args.tag}, {', '.join(langs)})")
     out: dict[str, Any] = {}
     if args.from_recording:
         # preflight on: the knobs after the eager flush, replayed on a live recording
         base = _recorded_profile(args.tag, langs)
-        factory = ScorerFactory(_weights_for("learned" if base.weights else "fallback"))
+        kind = _recorded_kind(base, args)
+        turns = _turns(args.tag, langs, kind)
+        print(f"tuning on {len(turns)} turns ({args.tag}, {', '.join(langs)})")
+        factory = _factory(kind)
         eagerness = args.eagerness[0] if args.eagerness else "balanced"
         print(f"{eagerness}: from {base}")
         budget = args.budget if args.budget is not None else BUDGETS[eagerness]
@@ -874,7 +938,10 @@ def cmd_tune(args: argparse.Namespace) -> None:
         path = _dump(f"tune_{args.tag}.json", out)
         print(f"wrote {path}")
         return
-    factory = ScorerFactory(_weights_for(args.scorer))
+    # several recordings, comma-separated, are pooled (e.g. every noise condition)
+    turns = [t for tag in args.tag.split(",") for t in _turns(tag, langs, args.scorer)]
+    print(f"tuning on {len(turns)} turns ({args.tag}, {', '.join(langs)})")
+    factory = _factory(args.scorer)
     grid = {k: v for k, v in TUNE_GRID.items() if k not in (args.freeze or [])}
     for eagerness in args.eagerness or EAGERNESS:
         base = _base_profile(args, eagerness)
@@ -897,10 +964,10 @@ def cmd_tune(args: argparse.Namespace) -> None:
 
 
 def cmd_report(args: argparse.Namespace) -> None:
-    factory = ScorerFactory(_weights_for(args.scorer))
-    sets = {"en": load_turns(args.tag, ["en"])}
+    factory = _factory(args.scorer)
+    sets = {"en": _turns(args.tag, ["en"], args.scorer)}
     if not args.english_only:
-        sets["non-en"] = load_turns(args.tag, NON_EN)
+        sets["non-en"] = _turns(args.tag, NON_EN, args.scorer)
     if args.same_turns_as:
         keep = {t.id for t in load_turns(args.same_turns_as, LANGUAGES)}
         sets = {k: [t for t in v if t.id in keep] for k, v in sets.items()}
@@ -935,15 +1002,12 @@ def cmd_report(args: argparse.Namespace) -> None:
 def cmd_replay(args: argparse.Namespace) -> None:
     """Replay a `--mode machine` recording with the profile it was recorded with."""
     langs = args.lang or LANGUAGES
-    turns = load_turns(args.tag, langs)
-    if not turns:
-        raise SystemExit(f"no recording under data/raw/{args.tag}")
-    with raw_path(args.tag, turns[0].language).open() as f:
-        recorded = json.loads(f.readline())["settings"]["profile"]
-    profile = TurnProfile(**recorded)
+    profile = _recorded_profile(args.tag, langs)
     if args.set:
         profile = dataclasses.replace(profile, **parse_overrides(args.set))
-    factory = ScorerFactory(_weights_for("learned" if profile.weights else "fallback"))
+    kind = _recorded_kind(profile, args)
+    turns = _turns(args.tag, langs, kind)
+    factory = _factory(kind)
     out: dict[str, Any] = {"profile": dataclasses.asdict(profile)}
     for name, keep in (
         ("en", lambda t: t.language == "en"),
@@ -960,7 +1024,7 @@ def cmd_replay(args: argparse.Namespace) -> None:
 
 
 def cmd_noise(args: argparse.Namespace) -> None:
-    factory = ScorerFactory(_weights_for(args.scorer))
+    factory = _factory(args.scorer)
     tuned = json.loads(Path(args.tuned).read_text()) if args.tuned else None
     conditions = ["passive"] + [
         f"passive-{k}{snr}" for k in ("pink", "babble") for snr in (15, 10, 5)
@@ -972,12 +1036,12 @@ def cmd_noise(args: argparse.Namespace) -> None:
         if not noisy_ids:
             continue
         for cond in conditions:
-            turns = [t for t in load_turns(cond, langs) if t.id in noisy_ids]
+            turns = [t for t in _turns(cond, langs, args.scorer) if t.id in noisy_ids]
             for eagerness in args.eagerness or EAGERNESS:
                 profile = (
                     TurnProfile(**tuned[eagerness]["profile"])
                     if tuned
-                    else preset(eagerness, scorer=args.scorer)  # type: ignore[arg-type]
+                    else _base_profile(args, eagerness)
                 )
                 if args.preflight is not None:
                     profile = dataclasses.replace(profile, preflight=args.preflight == "on")
@@ -990,18 +1054,19 @@ def cmd_noise(args: argparse.Namespace) -> None:
 def cmd_check(args: argparse.Namespace) -> None:
     """The score cache changes nothing: same traces as a plain `LearnedScorer`."""
     weights = load_weights("default")
-    turns = random.Random(0).sample(load_turns("passive", ["en", "fr", "ja"]), 300)
+    acoustic = args.scorer == "acoustic"
+    turns = random.Random(0).sample(_turns("passive", ["en", "fr", "ja"], args.scorer), 300)
     profiles = [
-        dataclasses.replace(preset(e, scorer="learned"), preflight=pf)
+        dataclasses.replace(_base_profile(args, e), preflight=pf)
         for e in EAGERNESS
         for pf in (False, True)
     ]
-    factory = ScorerFactory(weights)
+    factory = _factory(args.scorer)
     mismatches = 0
     for p in profiles:
         for t in turns:
             a = simulate(t, p, factory(t, p))
-            b = simulate(t, p, LearnedScorer(weights))
+            b = simulate(t, p, LearnedScorer(weights, acoustic=acoustic))
             mismatches += a != b
     print(f"{len(profiles) * len(turns)} replays, {mismatches} differ between cached and plain")
     if mismatches:
@@ -1010,7 +1075,12 @@ def cmd_check(args: argparse.Namespace) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    ap.add_argument("--scorer", choices=("learned", "fallback"), default="learned")
+    ap.add_argument(
+        "--scorer",
+        choices=("learned", "acoustic", "fallback"),
+        default="learned",
+        help="acoustic: the learned scorer with its acoustic trees and presets",
+    )
     ap.add_argument("--tag", default="passive", help="recording under data/raw; `tune` pools a,b,c")
     ap.add_argument("--lang", nargs="+", choices=LANGUAGES)
     ap.add_argument("--flush-rtt", type=float, default=DEFAULT_FLUSH_RTT)

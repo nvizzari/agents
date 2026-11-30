@@ -128,49 +128,33 @@ unless you want that floor.
 ### Presets
 
 `eagerness` picks how much false cut-off risk buys latency: `"responsive"`, `"balanced"`
-(the default) or `"prudent"`, calibrated for 10%, 5% and 2% false cut-offs. The scorer
-never saw English, but English is not fully held out from the presets: the quick
-non-English re-calibration left `balanced` committing at 0.96, which on English missed
-15% of turn ends within 1.5 s, and its `commit_threshold` was then set to 0.93 from 240
-English eot-bench rows. On those rows, in eot-bench terms (pauses of 0.2 to 5 s, mean
-latency at the 5% budget), `balanced` goes from 3.3% of pauses cut and 1,065 ms to 4.4%
-and 849 ms. Those two figures replay the scores recorded at 0.96; a live run at 0.90
-matched its replay within 0.5 points and 25 ms, and ended no more turns while the user
-was talking (5 against 7). eot-bench counts audio time and pauses the audio while a flush
-is unanswered, so it leaves out the flush round trip (about 310 ms); pushed at real-time
-pacing through `STTv2.stream()`, the same rows at 0.96 came out 110 ms slower at the 5%
-budget.
+(the default) or `"prudent"`, calibrated for 10%, 5% and 2% false cut-offs on all 14
+eot-bench languages pooled, English included, counting a turn ended while the user is
+still talking as one more cut-off. Each scorer has its own presets, calibrated the same
+way: thresholds on the recorded streams with preflight off, then, with preflight on, the
+knobs that act after the eager flush on live recordings (60 turns per language, the
+flushes really sent). On those 840 turns (tuned and measured on the same turns):
 
-The table below predates both re-calibrations and has not been re-measured. It was
-measured on English (production Gradium, model `933b5345@150`), with preflight on as
-shipped:
+| Preset | Without the acoustic model: decision / `END_OF_SPEECH` mean | With it | Cut-offs incl. speech |
+|---|---|---|---|
+| `responsive` | 718 / 926 ms | 621 / 842 ms | 9.7% / 9.3% |
+| `balanced` | 1,434 / 1,510 ms | 1,144 / 1,257 ms | 4.8% / 5.0% |
+| `prudent` | 2,025 / 2,155 ms | 2,052 / 2,219 ms | 1.9% / 1.9% |
 
-| Preset | Hold cut-offs | Cut-offs incl. speech | Turns cut off | Decision, mean / p50 / p90 | `END_OF_SPEECH`, mean / p50 / p90 | Wasted preflights per turn |
-|---|---|---|---|---|---|---|
-| `responsive` | 9.0% | 20.1% | 17.0% | 719 / 608 / 1,221 ms | 900 / 777 / 1,451 ms | 0.15 (13.8% of turns) |
-| `balanced` | 4.6% | 10.0% | 8.8% | 996 / 840 / 1,440 ms | 1,130 / 1,003 / 1,627 ms | 0.13 (11.0% of turns) |
-| `prudent` | 2.4% | 4.6% | 4.0% | 1,555 / 1,296 / 3,096 ms | 1,647 / 1,396 / 3,104 ms | 0.04 (4.2% of turns) |
+On eot-bench English (in-sample, all 2,288 turns, production Gradium), `balanced` ends a
+turn 1,337 ms after the silence starts without the acoustic model and 1,129 ms with it,
+cutting off 2.6% and 2.7% of pauses of 0.2 to 5 s.
 
 How to read it:
 
 - Latencies are counted from the start of the annotated end-of-turn silence. *Decision*
   is when the state machine commits; *`END_OF_SPEECH`* is when the event reaches the
-  session, after the flush reply (312 to 330 ms p50, 346 to 361 ms p90 over five
-  real-time runs) unless an eager flush already returned.
-- *Hold cut-offs* is eot-bench's false cut-off rate: the share of mid-turn pauses of 0.2
-  to 5 s in which the turn was ended. eot-bench cannot see a turn ended while the user is
-  still talking, yet more than half of the cut-offs happen there: the learned score was
-  trained on silences only and sometimes fires on speech. *Cut-offs incl. speech* counts
-  each one as one more cut-off over the same pauses; *turns cut off* is the share of
-  turns ended at least once too early. Short replies ("yes", "thank you") are hit hardest: for
-  `balanced`, 23% including speech against 5% for the `general` cohort.
-- The numbers come from 500 English turns replayed live through the plugin's state
-  machine with the flushes really sent. On the full 2,288 English turns with preflight
-  off, the same presets are 35 to 95 ms slower than on these 500, so expect the full-set
-  numbers to sit that much higher.
-- For comparison, on the same audio LiveKit's turn detector v1.1 reaches 824 ms mean
-  latency at eot-bench's 5% budget; this scorer, judged the same way (holds only, best
-  fixed policy), reaches 874 ms.
+  session, after the flush reply (about 310 ms) unless an eager flush already returned.
+- The budgets count turns ended while the user is still talking, which eot-bench cannot
+  see: the learned score was trained on silences only and sometimes fires on speech, and
+  short replies ("yes", "thank you") are hit hardest. A turn whose score never reaches
+  the commit threshold ends at `max_silence`, which `prudent` relies on for about a
+  quarter of turns.
 
 Any knob can be changed on top of a preset with `overrides`, for example
 `gradium.STTv2(eagerness="balanced", overrides={"max_silence": 2.5})`.
@@ -182,43 +166,85 @@ still holds and the STT emits `PREFLIGHT_TRANSCRIPT`, so the session starts the 
 before the turn is final (`preemptive_generation` is on by default in `AgentSession`). If
 the user goes on talking, the next interim cancels that generation.
 
-Measured against the same knobs with preflight off, on the same English turns:
+Measured against the same knobs with preflight off, on the 840 turns of the presets
+table (14 languages; the preflight knobs were tuned on these turns):
 
-| Preset | Cut-offs incl. speech | Decision | `END_OF_SPEECH` | LLM head start, p50 | Wasted generations |
-|---|---|---|---|---|---|
-| `responsive` | 20.1% vs 23.6% | +76 ms | -58 ms | 0 ms | 0.15 per turn |
-| `balanced` | 10.0% vs 13.5% | +124 ms | -57 ms | 5 ms | 0.13 per turn |
-| `prudent` | 4.6% vs 7.6% | +261 ms | +38 ms | 405 ms | 0.04 per turn |
+| Preset | Scorer | Cut-offs incl. speech | Decision | `END_OF_SPEECH` | LLM head start, p50 | Wasted generations |
+|---|---|---|---|---|---|---|
+| `responsive` | without the acoustic model | 9.7% vs 11.0% | +117 ms | +5 ms | 0 ms | 0.01 per turn |
+| `responsive` | with it | 9.3% vs 10.7% | +87 ms | -12 ms | 0 ms | 0.02 per turn |
+| `balanced` | without | 4.8% vs 5.1% | +125 ms | -119 ms | 240 ms | 0.07 per turn |
+| `balanced` | with | 5.0% vs 5.1% | +86 ms | -121 ms | 160 ms | 0.08 per turn |
+| `prudent` | without | 1.9% vs 2.0% | -196 ms | -386 ms | 640 ms | 0.05 per turn |
+| `prudent` | with | 1.9% vs 1.8% | -82 ms | -235 ms | 720 ms | 0.11 per turn |
 
-The commit is slower with preflight, because the scores read after a flush separate
-pauses from turn ends less well. The final transcript arrives sooner anyway, because the
-commit reuses the eager flush instead of waiting about 315 ms for its own reply, and
-fewer turns are cut off. The cost is LLM work: one wasted generation every 7 to 25
-turns. The framework allows 3 preemptive generations per turn
-(`PreemptiveGenerationOptions.max_retries`); no turn in these runs needed more. To turn
-preflight off: `overrides={"preflight": False}`.
+`responsive` and `balanced` commit about 100 ms later with preflight, because the scores
+read after a flush separate pauses from turn ends less well. For `balanced` and
+`prudent` the final transcript arrives sooner anyway, because the commit reuses the
+eager flush instead of waiting about 320 ms for its own reply. `responsive` commits
+within 160 ms of its eager flush, before that reply is back, so it gains nothing. The
+cost is LLM work: one wasted generation every 9 to 100 turns. The framework allows 3 preemptive
+generations per turn (`PreemptiveGenerationOptions.max_retries`); no turn in these runs
+needed more. To turn preflight off: `overrides={"preflight": False}`.
 
 ### Background noise
 
-There is no noise setting; in noise, choose one eagerness level stricter. Measured on 500
-English turns with noise mixed in (preflight off; `balanced` is 872 ms and 13.5% in
-quiet on these turns):
+There is no noise setting; in noise, choose one eagerness level stricter. Measured on
+500 English turns with noise mixed in, preflight off, without the acoustic model:
 
 | Noise | `responsive` cut-offs incl. speech / decision | `balanced` | `prudent` |
 |---|---|---|---|
-| quiet | 23.6% / 643 ms | 13.5% / 872 ms | 7.6% / 1,294 ms |
-| pink, 15 dB SNR | 30.6% / 672 ms | 16.6% / 919 ms | 9.2% / 1,402 ms |
-| pink, 5 dB | 36.9% / 688 ms | 19.0% / 953 ms | 10.3% / 1,468 ms |
-| babble, 15 dB | 38.9% / 1,229 ms | 17.0% / 2,322 ms | 4.8% / 4,231 ms |
-| babble, 10 dB | 42.1% / 1,613 ms | 15.9% / 3,271 ms | 4.1% / 4,910 ms |
-| babble, 5 dB | 53.1% / 2,352 ms | 19.7% / 4,537 ms | 8.1% / 5,246 ms |
+| quiet | 19.9% / 661 ms | 8.7% / 1,147 ms | 3.3% / 1,872 ms |
+| pink, 15 dB SNR | 27.1% / 693 ms | 12.9% / 1,208 ms | 5.2% / 1,848 ms |
+| pink, 10 dB | 29.7% / 700 ms | 12.4% / 1,252 ms | 4.1% / 1,950 ms |
+| pink, 5 dB | 30.8% / 711 ms | 12.7% / 1,276 ms | 4.4% / 1,993 ms |
+| babble, 15 dB | 33.6% / 1,307 ms | 9.4% / 3,528 ms | 2.0% / 4,929 ms |
+| babble, 10 dB | 34.1% / 1,889 ms | 9.0% / 4,195 ms | 2.8% / 5,358 ms |
+| babble, 5 dB | 41.7% / 2,705 ms | 15.5% / 4,576 ms | 6.8% / 5,591 ms |
 
-Steady noise mostly adds cut-offs; a stricter preset brings them back. Background
-voices are worse: the model hears them as the user still talking, so the silence clock
-never starts and turns end seconds late (with `balanced` at 10 dB, 31% of turns had not
-ended 3.5 s into the silence). Do not use `STTv2` where other people talk near
-the microphone. A `noisy` variant with stricter thresholds was calibrated and dropped: it
+(English runs above its budget in quiet: the presets are calibrated on 14 languages
+pooled, and short English replies are cut off more often.)
+
+Steady noise adds cut-offs, about 4 points for `balanced`, and little latency; a
+stricter preset brings them back. Background voices are worse: the model hears them as
+the user still talking, so the silence clock never starts and turns end seconds late.
+With `balanced` at 10 dB, half of the turns had not ended when the recording stopped,
+about 0.9 s after the audio. Do not use `STTv2` where other people talk near the
+microphone. A `noisy` variant with stricter thresholds was calibrated and dropped: it
 did no better than the next stricter eagerness.
+
+With the acoustic model, steady noise hides the silences from its trigger, so the scores
+are those of the table above, read against the acoustic scorer's presets: `balanced` is
+faster and cuts off more (13.3 to 16.2% at 1,069 to 1,126 ms in pink noise), `prudent`
+slower and safer (3.3 to 3.5% at 2,384 to 2,518 ms). In babble the trigger fires again
+and the turns stall as they do without the model.
+
+### Acoustic model (optional)
+
+```bash
+pip install "livekit-plugins-gradium[acoustic]"
+```
+
+With the `acoustic` extra (`onnxruntime`), `STTv2` also listens to the audio it sends:
+once per silence, after 0.2 s, a frozen Whisper-tiny encoder (int8, 8.4 MB, bundled)
+scores the last 8 s, and the scorer reads that score until the silence ends. It costs
+about 20 ms of one CPU core per call, about 17 calls per minute of English speech
+(0.6% of a core on average), and 70 MB of memory, timed on an Apple M5 only. A decision
+waits at most two steps (160 ms) for a score still being computed. Without the extra,
+`STTv2` scores with Gradium's probabilities alone and uses the presets calibrated for
+that. The presets of the acoustic scorer are its own; the thresholds you
+override are scores of whichever scorer runs (logged at debug level when a stream
+starts).
+
+The bundled weights are trained on all 14 eot-bench languages, English included, so
+eot-bench numbers on any of them are in-sample. On English, out-of-fold (5 folds by turn,
+the other languages always in training), the score's latency at the 5% false cut-off
+budget goes from 888 to 801 ms with the acoustic model, and at 10% from 617 to 519 ms;
+cut-offs at a 300 ms latency budget from 33.0% to 27.6%. In-sample, through the
+benchmark adapter: 817 to 705 ms at 5%, and at the `balanced` preset 1,337 to 1,129 ms
+mean latency at the same 2.7% of holds cut off. The presets of both scorers were
+calibrated the same way, on all 14 languages. "Background noise" has the numbers in
+noise.
 
 ### Scorer weights and the fallback
 
@@ -233,10 +259,7 @@ message, or the file cannot be read, the stream logs a warning and uses `min(p2,
 | `balanced` | 5.4% | 12.2% | 957 / 896 / 1,552 ms |
 | `prudent` | 1.9% | 4.5% | 1,736 / 1,728 / 2,320 ms |
 
-(All 2,288 English turns.) With preflight off on the same turns, the learned presets
-as re-calibrated on a small non-English sample (325 turns each), before `balanced` was
-set to 0.93, decided in 778, 1,005 and 1,388 ms while cutting 7.1%, 4.3% and 2.9% of
-holds. `weights=None` forces the fallback. To re-train the weights for a new server
+(All 2,288 English turns.) `weights=None` forces the fallback. To re-train the weights for a new server
 model or a new language, follow the runbook in
 [`tools/eot/README.md`](tools/eot/README.md#re-computing-the-scorer-weights-runbook).
 
@@ -245,7 +268,9 @@ read, and the three presets calibrated for their scores. `weights="default"` fol
 plugin: a release may ship re-trained weights and re-calibrated presets under that name.
 To keep today's behaviour across releases, copy the file and pass its path as `weights`.
 The file states its layout version, so a file written for this release keeps loading
-when the layout changes.
+when the layout changes. The bundled file also carries the acoustic model's head, trees
+and presets (`"format": 3`); the encoder is a separate file next to it, and a weights
+file made for another encoder runs without the acoustic model.
 
 One file can also carry a weight set per language (`"format": 2`): its `languages`
 object maps a language code to a weight set laid out as a single-set file, without the
@@ -270,10 +295,12 @@ assembles one from single-set files; see
   Reaching eot-bench's 300 ms budget needs a model-side change.
 - **Short replies are the weakest case.** With little audio and no access to the
   conversation, "Yes." and "Yes, but..." look alike; they account for most cut-offs.
-- **The weights are tied to the server model.** A model update silently moves turn-taking
-  to the slower fallback until the weights are re-trained.
-- **Languages.** Calibrated on ar, de, es, fr, hi, id, it, ja, ko, nl, pt, tr and zh and
-  measured on English. Any other language the server accepts is unmeasured.
+- **The weights are tied to the server model.** After a model update the stream logs a
+  warning and turn-taking runs on the fallback and its presets, which behave differently
+  (see "Scorer weights and the fallback"), until the weights are re-trained.
+- **Languages.** Trained and calibrated on ar, de, en, es, fr, hi, id, it, ja, ko, nl, pt,
+  tr and zh, the eot-bench languages, so every eot-bench number is in-sample. Any other
+  language the server accepts is unmeasured.
 - **Background voices** stall the end of turn (see above).
 - **Reconnects.** A setup option change (`language`, `keywords`, ...) reconnects. The
   user's turn continues over the new connection, but the scorer starts over: a turn that

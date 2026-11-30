@@ -53,7 +53,7 @@ from ..api import ws_headers
 from ..log import log_server_message, logger
 from ..models import LogLevel
 from ..tts import _close_error
-from . import signals
+from . import acoustic, signals
 from .machine import (
     Action,
     EndOfSpeech,
@@ -63,6 +63,7 @@ from .machine import (
     SendFlush,
     StartOfSpeech,
     TurnMachine,
+    TurnState,
 )
 from .profiles import FALLBACK_PRESETS, Eagerness, TurnOverrides, TurnProfile
 from .scorer import (
@@ -73,6 +74,7 @@ from .scorer import (
     Weights,
     load_scorer,
     load_weights_file,
+    weights_path,
 )
 
 SAMPLE_RATE = 24000
@@ -84,6 +86,9 @@ DEFAULT_GRADIUM_API = "api.gradium.ai"
 # Path of the streaming speech-to-text websocket on a Gradium API host:
 # https://docs.gradium.ai/api-reference/endpoint/stt-websocket
 _STT_PATH = "/api/speech/asr"
+# Close codes that end a draining connection normally. Any other close before the
+# server's end_of_stream lost the words it still held, and is reported as an error.
+_NORMAL_CLOSE_CODES = frozenset({1000})
 # Longest wait, after the client's end_of_stream, for the server to return its last
 # words and its own end_of_stream.
 _DRAIN_TIMEOUT = 5.0
@@ -116,6 +121,9 @@ class _Settings:
     log_level: LogLevel | None
     weights: str | Path | None = dataclasses.field(init=False)
     """The weight set to load; None asks for the fallback scorer."""
+    weights_version: int | None = dataclasses.field(init=False)
+    """Modification time of the weights file when these settings were built: a stream
+    reloads its scorer when it changes, even at the same path."""
     profile: TurnProfile = dataclasses.field(init=False)
     """The knobs for the requested scorer: the presets of the weight set for `language`
     when the file loads and has one, the fallback's otherwise. Overrides are applied and
@@ -126,13 +134,21 @@ class _Settings:
         weights = self.overrides.get("weights", DEFAULT_WEIGHTS)
         fallback = FALLBACK_PRESETS.profile(self.eagerness, self.overrides, weights=None)
         loaded: Weights | None = None
+        version: int | None = None
         if weights is not None:
             try:
-                # read once per process and file version; the stream reports a bad file
+                # read once per file version; the stream reports a bad file
+                version = weights_path(weights).resolve().stat().st_mtime_ns
                 loaded = load_weights_file(weights).for_language(self.language)
             except (OSError, ValueError):
                 loaded = None
+        if loaded is not None and loaded.acoustic is not None:
+            # The acoustic trees bring their own presets, used when the acoustic model
+            # loads, which depends on what is installed. Validate the overrides against
+            # them here, so a configuration is valid or not whatever the machine.
+            loaded.acoustic.presets.profile(self.eagerness, self.overrides, weights=weights)
         object.__setattr__(self, "weights", weights)
+        object.__setattr__(self, "weights_version", version)
         object.__setattr__(self, "_fallback", fallback)
         object.__setattr__(
             self, "profile", self._learned(loaded, weights) if loaded is not None else fallback
@@ -144,12 +160,18 @@ class _Settings:
     def profile_for(self, scorer: Scorer) -> TurnProfile:
         """The profile whose thresholds were calibrated for `scorer`.
 
-        A learned scorer brings its presets with its weights, so the thresholds always
-        belong to the trees that produce the score.
+        A learned scorer brings its presets with its weights (those of its acoustic
+        trees when they score), so the thresholds always belong to the trees that produce
+        the score.
         """
         if isinstance(scorer, LearnedScorer):
-            return self._learned(scorer.weights, self.weights)
+            return scorer.presets.profile(self.eagerness, self.overrides, weights=self.weights)
         return self._fallback
+
+    @property
+    def weights_key(self) -> tuple[str | Path | None, int | None]:
+        """The weights file and its version: a scorer loaded for another key is stale."""
+        return (self.weights, self.weights_version)
 
     def mistuned_overrides(self, scorer: Scorer) -> list[str]:
         """Score overrides tuned against another scorer than `scorer`, if declared."""
@@ -256,7 +278,8 @@ class STTv2(stt.STT):
                 `min(p2, p3)` fallback. Defaults to the bundled set. A weights file is
                 a complete detector version: trees, feature definitions and the presets
                 calibrated for them, so pinning a file pins the behaviour. The file is
-                read here, once per process.
+                read here; a running stream reloads it when an update finds it
+                changed.
             language: Language hint, sent to the server as given; "any" transcribes
                 any language. The server rejects a hint it does not know, which fails
                 the stream.
@@ -404,10 +427,22 @@ class STTv2(stt.STT):
             "log_level": log_level,
         }
         settings = self._settings.updated(**kwargs)
-        stream_settings = [(stream, stream._settings.updated(**kwargs)) for stream in self._streams]
+        staged = []
+        for stream in self._streams:
+            updated = stream._settings.updated(**kwargs)
+            staged.append((stream, updated, stream._prepare_settings(updated)))
+        # nothing has raised: apply to the provider and every stream
         self._settings = settings
-        for stream, updated in stream_settings:
-            stream._apply_settings(updated)
+        for stream, updated, profile in staged:
+            stream._apply_settings(updated, profile)
+
+
+@dataclass(frozen=True)
+class _LoadedScorer:
+    key: tuple[Any, ...]
+    scorer: Scorer
+    model: acoustic.AcousticModel | None
+    ready: signals.Ready
 
 
 @dataclass
@@ -449,8 +484,17 @@ class SpeechStream(stt.SpeechStream):
         self._connection_language = settings.language
         self._request_id = ""
         self._server_ready: signals.Ready | None = None
-        self._scorer_key: tuple[str | Path | None, str, str, int] | None = None
+        self._scorer_key: tuple[Any, ...] | None = None
         self._scorer_task: asyncio.Task[None] | None = None
+        # a scorer loaded by a settings update while a turn was open: installed when the
+        # turn ends, so one turn is scored by one scorer
+        self._pending_scorer: _LoadedScorer | None = None
+        # the acoustic model of the scorer in use, None when it has none or cannot run
+        self._acoustic: acoustic.AcousticModel | None = None
+        # the audio sent on the current connection and its trigger, when the acoustic
+        # extra is installed
+        self._tail: acoustic.AudioTail | None = None
+        self._acoustic_tasks: set[asyncio.Task[None]] = set()
         # bumped by each update that needs a new connection
         self._generation = 0
         self._malformed_logged = False
@@ -478,29 +522,46 @@ class SpeechStream(stt.SpeechStream):
         log_level: NotGivenOr[LogLevel | None] = NOT_GIVEN,
     ) -> None:
         """Same as `STTv2.update_options`, for this stream only."""
-        self._apply_settings(
-            self._settings.updated(
-                eagerness=eagerness,
-                overrides=overrides,
-                overrides_tuned_for=overrides_tuned_for,
-                weights=weights,
-                delay_in_frames=delay_in_frames,
-                language=language,
-                keywords=keywords,
-                keyword_boost=keyword_boost,
-                temperature=temperature,
-                log_level=log_level,
-            )
+        new = self._settings.updated(
+            eagerness=eagerness,
+            overrides=overrides,
+            overrides_tuned_for=overrides_tuned_for,
+            weights=weights,
+            delay_in_frames=delay_in_frames,
+            language=language,
+            keywords=keywords,
+            keyword_boost=keyword_boost,
+            temperature=temperature,
+            log_level=log_level,
         )
+        self._apply_settings(new, self._prepare_settings(new))
 
-    def _apply_settings(self, new: _Settings) -> None:
+    def _reloads_scorer(self, new: _Settings) -> bool:
+        return new.weights_key != self._settings.weights_key and self._server_ready is not None
+
+    def _prepare_settings(self, new: _Settings) -> TurnProfile | None:
+        """The profile `new` gives the scorer in use, computed before anything changes.
+
+        Raises `ValueError` when the overrides do not hold for that scorer's presets.
+        None when `new` loads another scorer: the profile then follows that scorer once
+        it is installed, and the current one keeps its profile until then.
+        """
+        if self._reloads_scorer(new):
+            return None
+        return new.profile_for(self._machine.scorer)
+
+    def _apply_settings(self, new: _Settings, profile: TurnProfile | None) -> None:
         old = self._settings
+        reload = self._reloads_scorer(new)
         self._settings = new
-        self._machine.profile = new.profile_for(self._machine.scorer)
-        if new.weights != old.weights and self._server_ready is not None:
+        if profile is not None:
+            self._machine.profile = profile
+        ready = self._server_ready
+        if reload and ready is not None:
             if self._scorer_task is not None:
                 self._scorer_task.cancel()
-            self._scorer_task = asyncio.create_task(self._install_scorer(self._server_ready))
+            self._pending_scorer = None
+            self._scorer_task = asyncio.create_task(self._install_scorer(ready, at_turn_end=True))
         if new.setup_key() != old.setup_key():
             self._generation += 1
             with contextlib.suppress(utils.aio.ChanClosed):
@@ -510,42 +571,70 @@ class SpeechStream(stt.SpeechStream):
     async def aclose(self) -> None:
         if self._scorer_task is not None:
             await utils.aio.cancel_and_wait(self._scorer_task)
+        await utils.aio.cancel_and_wait(*self._acoustic_tasks)
         await super().aclose()
 
-    async def _install_scorer(self, ready: signals.Ready) -> None:
+    async def _install_scorer(self, ready: signals.Ready, *, at_turn_end: bool = False) -> None:
         """Load the scorer for the connection's language and the server's model and
         delay, unless already loaded.
 
         The machine's thresholds follow the scorer that actually loaded: when the
         weights are unusable, or hold no weight set for the language, the fallback runs
         with the fallback's calibrated profile.
+
+        With `at_turn_end` (a settings update), a scorer loaded while a turn is open is
+        installed when the turn ends: the scorer in use holds the turn's context, its
+        feature history and whether a flush was sent, and a new one would score the
+        rest of the turn without it.
         """
+        weights_key = self._settings.weights_key
         weights = self._settings.weights
         language = self._connection_language
-        key = (weights, language, ready.model, ready.delay_in_frames)
+        key = (weights_key, language, ready.model, ready.delay_in_frames)
         if key == self._scorer_key:
+            # still the right scorer; the settings may have changed while it was kept
+            self._machine.profile = self._settings.profile_for(self._machine.scorer)
             return
-        scorer: Scorer = (
-            FallbackScorer()
-            if weights is None
-            # reads the weights file: keep it off the event loop
-            else await asyncio.to_thread(
-                load_scorer,
-                weights,
-                language=language,
-                model=ready.model,
-                delay_in_frames=ready.delay_in_frames,
+        scorer: Scorer
+        model: acoustic.AcousticModel | None
+        if weights is None:
+            scorer, model = FallbackScorer(), None
+        else:
+            # reads the weights file and the acoustic model: keep it off the event loop
+            scorer, model = await asyncio.to_thread(
+                _load_scorer, weights, language, ready.model, ready.delay_in_frames
             )
-        )
         if (
-            weights != self._settings.weights
+            weights_key != self._settings.weights_key
             or language != self._connection_language
             or ready is not self._server_ready
         ):
             return  # superseded by a settings update or reconnect while loading
-        self._scorer_key = key
+        loaded = _LoadedScorer(key, scorer, model, ready)
+        if at_turn_end and self._machine.state is not TurnState.IDLE:
+            self._pending_scorer = loaded
+            return
+        self._use_scorer(loaded)
+
+    def _install_pending_scorer(self) -> None:
+        """Install the scorer held back by `_install_scorer` once no turn is open."""
+        loaded = self._pending_scorer
+        if loaded is None or self._machine.state is not TurnState.IDLE:
+            return
+        self._pending_scorer = None
+        if (
+            loaded.ready is self._server_ready
+            and loaded.key[0] == self._settings.weights_key
+            and loaded.key[1] == self._connection_language
+        ):
+            self._use_scorer(loaded)
+
+    def _use_scorer(self, loaded: _LoadedScorer) -> None:
+        scorer, ready = loaded.scorer, loaded.ready
+        self._scorer_key = loaded.key
         self._machine.set_scorer(scorer)
         self._machine.profile = self._settings.profile_for(scorer)
+        self._acoustic = loaded.model
         logger.debug("Gradium scorer %s for model %s", scorer.name, ready.model)
         mistuned = self._settings.mistuned_overrides(scorer)
         if mistuned:
@@ -574,12 +663,19 @@ class SpeechStream(stt.SpeechStream):
             ws = await self._connect_ws(settings)
             self._connection_language = settings.language
             self._input_ch.restart_provider_clock()
+            # the audio clock restarts with the connection; results still being computed
+            # describe the previous one
+            await utils.aio.cancel_and_wait(*self._acoustic_tasks)
+            # follows the audio from the connection's first sample, before `ready` says
+            # whether the scorer has an acoustic model
+            self._tail = acoustic.AudioTail() if acoustic.runtime_available() else None
             ended = False
             try:
                 await self._run_connection(ws, conn)
                 ended = not conn.reconnect
             finally:
                 self._server_ready = None
+                self._pending_scorer = None
                 # Whatever ended the connection, no received word stays buffered. Only the
                 # end of input ends the user's turn: after a reconnect or a failure the
                 # base class retries, and the turn continues on the next connection.
@@ -607,7 +703,10 @@ class SpeechStream(stt.SpeechStream):
             if recv_task in done:
                 recv_task.result()
             elif conn.closing:
-                logger.warning("Gradium did not end the session in time, closing it")
+                # A healthy session answers end_of_stream within a second. The words
+                # received are emitted by `_run`; the ones the server still held are
+                # lost, which the caller must hear about.
+                raise APIConnectionError("Gradium did not end the session in time")
             else:
                 raise APIConnectionError("Gradium connection stalled after a failed write")
         finally:
@@ -667,7 +766,7 @@ class SpeechStream(stt.SpeechStream):
                 conn.reconnect = True
                 break
             if isinstance(item, self._FlushSentinel):
-                if not await _send_audio(ws, bstream.flush()):
+                if not await self._send_audio(ws, bstream.flush()):
                     return
                 if self._input_ch.closed and self._input_ch.empty():
                     # the flush `end_input()` queues before closing: end_of_stream below
@@ -675,14 +774,50 @@ class SpeechStream(stt.SpeechStream):
                     continue
                 await self._apply(ws, self._machine.request_flush())
                 continue
-            if not await _send_audio(ws, bstream.write(item.data.tobytes())):
+            if not await self._send_audio(ws, bstream.write(item.data.tobytes())):
                 return
         # end of input, or a reconnect: send what is buffered and ask the server to
         # return its last words
-        if not await _send_audio(ws, bstream.flush()):
+        if not await self._send_audio(ws, bstream.flush()):
             return
         conn.closing = True
         await _send(ws, {"type": "end_of_stream"})
+
+    async def _send_audio(
+        self, ws: aiohttp.ClientWebSocketResponse, frames: list[rtc.AudioFrame]
+    ) -> bool:
+        """Send `frames`, and run the acoustic trigger on them once sent."""
+        if not await _send_audio(ws, frames):
+            return False
+        tail = self._tail
+        if tail is None:
+            return True
+        for frame in frames:
+            events = tail.push(frame.data)
+            if self._acoustic is None:
+                continue
+            for event in events:
+                if isinstance(event, acoustic.SilenceEnded):
+                    self._machine.on_acoustic(None, event.time)
+                    continue
+                self._machine.on_acoustic_request(event.time)
+                task = asyncio.create_task(self._score_audio(tail, event))
+                self._acoustic_tasks.add(task)
+                task.add_done_callback(self._acoustic_tasks.discard)
+        return True
+
+    async def _score_audio(self, tail: acoustic.AudioTail, event: acoustic.Silence) -> None:
+        model = self._acoustic
+        if model is None:
+            return
+        try:
+            score = await asyncio.to_thread(model.score, event.audio)
+        except Exception:
+            # the predictor gives up on the request after two steps
+            logger.exception("Gradium acoustic model failed")
+            return
+        if tail is self._tail and model is self._acoustic:
+            self._machine.on_acoustic(score, event.time)
 
     async def _recv_loop(self, ws: aiohttp.ClientWebSocketResponse, conn: _Connection) -> None:
         monitor = utils.aio.WebSocketMonitor(
@@ -695,10 +830,15 @@ class SpeechStream(stt.SpeechStream):
                 aiohttp.WSMsgType.CLOSE,
                 aiohttp.WSMsgType.CLOSING,
             ):
-                if conn.closing:
+                if conn.closing and ws.close_code in _NORMAL_CLOSE_CODES:
                     return
+                # The words received so far are emitted by `_run` whatever ended the
+                # connection; an abnormal close while draining lost the ones the server
+                # still held, so it is an error like any other.
                 raise _close_error(
-                    "Gradium connection closed unexpectedly",
+                    "Gradium connection closed while draining"
+                    if conn.closing
+                    else "Gradium connection closed unexpectedly",
                     code=ws.close_code,
                     body=f"{msg.data=} {msg.extra=}",
                     reason=msg.extra,
@@ -738,6 +878,8 @@ class SpeechStream(stt.SpeechStream):
                 # the connection's end is handled once, by `_run`, which knows whether the
                 # user's turn continues on another connection
                 await self._apply(ws, self._machine.on_signal(sig))
+                if self._pending_scorer is not None:
+                    self._install_pending_scorer()
 
             if isinstance(sig, (signals.Step, signals.Word, signals.WordEnd, signals.Flushed)):
                 self._mark_provider_progress()
@@ -799,6 +941,26 @@ class SpeechStream(stt.SpeechStream):
                 )
             with contextlib.suppress(utils.aio.ChanClosed):
                 self._event_ch.send_nowait(event)
+
+
+def _load_scorer(
+    weights: str | Path, language: str, model: str, delay_in_frames: int
+) -> tuple[Scorer, acoustic.AcousticModel | None]:
+    """The scorer for the connection, with its acoustic model when it has one that runs.
+
+    Without the model (the `acoustic` extra not installed, or a file that fails to load),
+    the weight set scores with its format 1 trees and presets, as before the acoustic
+    model existed.
+    """
+    scorer = load_scorer(
+        weights, language=language, model=model, delay_in_frames=delay_in_frames, acoustic=True
+    )
+    if not isinstance(scorer, LearnedScorer) or scorer.acoustic is None:
+        return scorer, None
+    acoustic_model = acoustic.load_model(scorer.acoustic)
+    if acoustic_model is None:
+        return LearnedScorer(scorer.weights), None
+    return scorer, acoustic_model
 
 
 _EVENT_TYPES: dict[type[Action], stt.SpeechEventType] = {

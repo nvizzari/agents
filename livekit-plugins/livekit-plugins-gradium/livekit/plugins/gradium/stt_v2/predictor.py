@@ -16,6 +16,9 @@ Inputs:
     `on_turn_closed(next_turn_started)`: the caller closed the turn (after `EndOfTurn`,
         or early, e.g. on a manual flush).
     `reset(keep_turn)`: the connection is over; the next one restarts the audio clock.
+    `on_acoustic_request(time)`, `on_acoustic(score, time)`: the caller started an
+        acoustic score of the audio up to `time`, then reports it (or None: the last one
+        no longer holds from `time`). See "Acoustic scores" below.
 
 Outputs: at most one `Decision` per input (`TurnStarted`, `Paused`, `Resumed`, `Eager`,
 `EndOfTurn`), stamped with connection audio time.
@@ -51,6 +54,14 @@ Transitions:
                            PAUSED, its silence counted from the new connection's first
                            audio; COMMITTED goes to IDLE.
 
+Acoustic scores. A scorer with acoustic forests reads an acoustic score from the step
+after the audio it describes, as in training. While a requested score is overdue (a step
+past its time has arrived without it), the predictor neither enters EAGER nor commits
+(except on `max_silence`), for at most `ACOUSTIC_WAIT_STEPS` steps; then it gives up on that request,
+drops its late result, and decides on the score it has. A replay that delivers every
+result before the next step therefore decides exactly as training scored, and a slow
+inference delays a decision by two steps at most.
+
 Late words. Words arrive about 1.2 s after they start, so the words spoken just before
 a pause arrive while PAUSED or EAGER. A word is a resume only when it starts at or after
 the pause began; earlier words are the delayed tail of the speech before the pause.
@@ -63,7 +74,7 @@ from dataclasses import dataclass
 from typing import TypeAlias
 
 from .profiles import TurnProfile
-from .scorer import Scorer
+from .scorer import ACOUSTIC_TIME_TOLERANCE, Scorer
 from .signals import STEP_DURATION, Step, Word
 
 # Works around floating-point rounding. Audio times are multiples of the 80 ms step
@@ -73,6 +84,8 @@ from .signals import STEP_DURATION, Step, Word
 # time on others. A duration within this margin of a limit counts as reaching it; the
 # margin is far below one step, so it never makes a limit fire early.
 TIME_EPSILON = 1e-6
+# Steps a decision waits for an overdue acoustic score.
+ACOUSTIC_WAIT_STEPS = 2
 
 
 class TurnState(enum.Enum):
@@ -138,6 +151,9 @@ class EndOfTurnPredictor:
         # turn scope
         self._eager_count = 0
 
+        # audio times of the acoustic scores requested and not yet reported
+        self._acoustic_pending: list[float] = []
+
         # pause scope
         self._pause_start = 0.0
         self._eager_start = 0.0
@@ -196,6 +212,7 @@ class EndOfTurnPredictor:
             # warm-up: the head has no context yet, its score is not used
             return None
         self._last_score = score = self._scorer.on_step(step)
+        waiting = self._acoustic_overdue(t)
         state = self._state
 
         if state is TurnState.IDLE:
@@ -225,6 +242,11 @@ class EndOfTurnPredictor:
             # PAUSED/EAGER -> COMMITTED: `max_silence` ends the turn whatever the score
             return self._commit()
 
+        if waiting:
+            if score < p.commit_threshold:
+                # a step not decided on still breaks the run of confirming steps
+                self._confirm_count = 0
+            return None
         if state is TurnState.PAUSED:
             if self._eager_allowed():
                 if silence >= p.min_silence and score >= p.eager_threshold:
@@ -264,6 +286,19 @@ class EndOfTurnPredictor:
     def on_flush_sent(self) -> None:
         self._scorer.on_flush()
 
+    def on_acoustic_request(self, audio_time: float) -> None:
+        """An acoustic score of the audio up to `audio_time` is being computed."""
+        self._acoustic_pending.append(audio_time)
+
+    def on_acoustic(self, score: float | None, audio_time: float) -> None:
+        """Report a requested score, or None: the last score no longer holds from
+        `audio_time` on. A score whose request was given up on is dropped."""
+        if score is not None:
+            if audio_time not in self._acoustic_pending:
+                return  # given up on: deciding without it already
+            self._acoustic_pending.remove(audio_time)
+        self._scorer.on_acoustic(score, audio_time)
+
     def on_turn_closed(self, *, next_turn_started: bool = False) -> None:
         """The caller closed the turn: per-turn context starts over.
 
@@ -297,6 +332,7 @@ class EndOfTurnPredictor:
         self._audio_time = 0.0
         self._steps_seen = 0
         self._last_score = None
+        self._acoustic_pending.clear()
         self._scorer.reset()
 
     # transitions
@@ -321,6 +357,15 @@ class EndOfTurnPredictor:
         else:
             self._confirm_count = 0
         return self._confirm_count >= self._profile.confirm_steps
+
+    def _acoustic_overdue(self, t: float) -> bool:
+        """A requested score is late at the step at `t`; requests late by more than
+        `ACOUSTIC_WAIT_STEPS` steps are given up."""
+        tol = ACOUSTIC_TIME_TOLERANCE
+        limit = ACOUSTIC_WAIT_STEPS * STEP_DURATION + tol
+        pending = self._acoustic_pending
+        pending[:] = [r for r in pending if t - r <= limit]
+        return any(t > r + tol for r in pending)
 
     def _eager_allowed(self) -> bool:
         return self._profile.preflight and self._eager_count < self._profile.max_eager_per_turn

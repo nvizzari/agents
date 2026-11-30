@@ -12,6 +12,9 @@ Inputs:
     `on_signal(sig)`: one parsed server message (see `signals`).
     `request_flush()`: the framework asked for a manual flush (`manual_flush=True`).
     `finalize(keep_turn)`: the connection is over (end of input, socket lost, reconnect).
+    `on_acoustic_request(time)`, `on_acoustic(score, time)`: an acoustic score of the
+        connection's audio, passed to the predictor (see `predictor`). Decisions only
+        happen on steps, so these return no action.
 
 Outputs: a sequence of actions (`StartOfSpeech`, `Interim`, `Preflight`, `Final`,
 `EndOfSpeech`, `SendFlush`). The caller executes them in order.
@@ -286,6 +289,12 @@ class TurnMachine:
                 # restarts with the clock
                 self._predictor.reset(keep_turn=True)
         return self._take()
+
+    def on_acoustic_request(self, audio_time: float) -> None:
+        self._predictor.on_acoustic_request(audio_time)
+
+    def on_acoustic(self, score: float | None, audio_time: float) -> None:
+        self._predictor.on_acoustic(score, audio_time)
 
     def request_flush(self) -> Sequence[Action]:
         """The framework asked to finalise what was heard (`manual_flush=True`).
