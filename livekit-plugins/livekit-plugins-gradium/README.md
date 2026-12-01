@@ -150,6 +150,9 @@ How to read it:
 - Latencies are counted from the start of the annotated end-of-turn silence. *Decision*
   is when the state machine commits; *`END_OF_SPEECH`* is when the event reaches the
   session, after the flush reply (about 310 ms) unless an eager flush already returned.
+  These were measured before the machine waited 4 steps after a reply for the turn's
+  last word ("How it decides"); a preset that commits before its eager flush's reply is
+  complete ends about 100 ms later than shown.
 - The budgets count turns ended while the user is still talking, which eot-bench cannot
   see: the learned score was trained on silences only and sometimes fires on speech, and
   short replies ("yes", "thank you") are hit hardest. A turn whose score never reaches
@@ -334,7 +337,7 @@ stateDiagram-v2
     PAUSED --> COMMITTED: no EAGER allowed, silence >= min_silence and score >= commit_threshold; or silence >= max_silence
     EAGER --> SPEAKING: same as PAUSED --> SPEAKING
     EAGER --> COMMITTED: score >= commit_threshold, confirm_timeout, or silence >= max_silence
-    COMMITTED --> IDLE: flush reply (or 1.5 s of audio without one)
+    COMMITTED --> IDLE: flush reply complete (or 1.5 s of audio without one)
 ```
 
 | From | To | When | What the session sees |
@@ -342,17 +345,24 @@ stateDiagram-v2
 | `IDLE` | `SPEAKING` | a word arrives, or (with `start_threshold`) the score drops to it | `START_OF_SPEECH`, then `INTERIM_TRANSCRIPT` |
 | `SPEAKING` | `PAUSED` | score >= `pause_threshold`; the silence clock starts | nothing |
 | `PAUSED` | `SPEAKING` | score < `resume_threshold`, or a word that starts after the pause began | `INTERIM_TRANSCRIPT` for new words |
-| `PAUSED` | `EAGER` | `preflight` on, fewer than `max_eager_per_turn` entries this turn, silence >= `min_silence`, score >= `eager_threshold` | a `flush` is sent; its reply emits `PREFLIGHT_TRANSCRIPT` with every word of the turn |
+| `PAUSED` | `EAGER` | `preflight` on, fewer than `max_eager_per_turn` entries this turn, silence >= `min_silence`, score >= `eager_threshold` | a `flush` is sent; once its reply is complete (below), `PREFLIGHT_TRANSCRIPT` with every word of the turn |
 | `PAUSED` | `COMMITTED` | no `EAGER` entry allowed and score >= `commit_threshold` for `confirm_steps` steps after `min_silence`; or silence >= `max_silence` | a `flush` is sent |
 | `EAGER` | `SPEAKING` | as `PAUSED` -> `SPEAKING` | an `INTERIM_TRANSCRIPT` that differs from the preflight: the framework cancels the preemptive generation |
 | `EAGER` | `COMMITTED` | score >= `commit_threshold` for `confirm_steps` steps, `confirm_timeout` in `EAGER`, or silence >= `max_silence` | the eager flush is reused |
-| `COMMITTED` | `IDLE` | the flush reply arrives (at once if the eager flush was already answered), or 1.5 s of audio passes without it | `FINAL_TRANSCRIPT`, then `END_OF_SPEECH` with the end time of the last word |
+| `COMMITTED` | `IDLE` | the flush reply is complete (at once if the eager flush's reply already was), or 1.5 s of audio passes without it | `FINAL_TRANSCRIPT`, then `END_OF_SPEECH` with the end time of the last word |
 | any open state | `IDLE` | end of input, or the reply to a manual flush (`commit_user_turn`) | `FINAL_TRANSCRIPT` (empty if nothing was heard, for a manual flush), then `END_OF_SPEECH` |
 | any open state | `SPEAKING` | a reconnect (`update_options` with a setup option) or a lost connection that is retried | `FINAL_TRANSCRIPT` with the words so far and no `END_OF_SPEECH`: the turn goes on over the new connection, and the framework appends the finals |
 
 Silence is counted from the entry to `PAUSED`, not from the true end of speech. Words
 arrive about 1.2 s after they are spoken, so the words before a pause usually arrive during
 it; a word only counts as a resume when it starts after the pause began.
+
+A flush reply is complete on the 4th step after the server's `flushed`, not on `flushed`
+itself: the server sends a word only once it has processed 0.16 to 0.32 s of audio past
+the word's end (more for numbers and dates it formats), so the last word of a turn often
+comes 1 to 3 steps after `flushed`. Those steps arrive about 30 ms apart, so the wait
+adds about 100 ms when the commit comes before it. A manual flush is answered at
+`flushed`.
 
 ### Knobs
 

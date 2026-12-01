@@ -22,14 +22,14 @@ Outputs: a sequence of actions (`StartOfSpeech`, `Interim`, `Preflight`, `Final`
 The machine's state is the predictor's (see `predictor` for the transitions). What the
 machine does on each decision:
     `TurnStarted`   `StartOfSpeech`, then an `Interim` when a word opened the turn.
-    `Eager`         send a flush; its `flushed` reply emits `Preflight` with every
-                    pending word of the turn.
+    `Eager`         send a flush; once its reply is complete (see "Flush replies"),
+                    emit `Preflight` with every pending word of the turn.
     `Resumed`       forget the pause's flush. The interim that follows the new words
                     makes the framework cancel the preemptive generation.
     `EndOfTurn`     COMMITTED: wait for the flush that returns the words still held by
-                    the model delay, reusing the eager flush when there is one. Its reply
-                    emits `Final` then `EndOfSpeech` and returns to IDLE, as does
-                    `FLUSH_REPLY_TIMEOUT` of audio without a reply.
+                    the model delay, reusing the eager flush when there is one. Once its
+                    reply is complete, emit `Final` then `EndOfSpeech` and return to
+                    IDLE, as does `FLUSH_REPLY_TIMEOUT` of audio without a reply.
 Other transitions, owned by the machine:
     any -> IDLE            `finalize()`, server `end_of_stream`, server `error`, a new
                            `ready` after steps on the old connection: buffered words are
@@ -44,15 +44,27 @@ Other transitions, owned by the machine:
                            `EndOfSpeech`.
 
 Choices for the edge cases:
+    Flush replies. `flushed` comes before the turn's last word. The server answers once
+    it has run the model delay out, but it sends a word only after processing some audio
+    past that word's end, flush or not: 0.16 to 0.32 s past it for a plain word, 0.4 to
+    0.6 s for a short number, about 1 s for a date or a phone number it formats. When the
+    flush closely follows the speech end, the last word arrives 1 to 3 steps after the
+    reply (live, responsive preset: 14 of 40 turns). So a reply to a pause flush (eager
+    or commit) counts as complete only on the `FLUSH_SETTLE_STEPS`-th step after it;
+    the preflight and the final both wait for that. A preflight without the last word
+    would start a generation the word then cancels. A manual flush is answered at its
+    reply: the framework may stop sending audio once it has asked (push-to-talk), and
+    no step would come.
     Late words. In COMMITTED, words that start before the commit point belong to the
     committed turn; later ones are held and open the next turn once the committed one is
     emitted. A word that arrives after the turn was emitted opens the next turn, even
     when it started before the commit point: the server sends each word once, so it is
     speech the committed turn does not contain. This happens when the speaker resumes
     between an eager flush and the commit (the commit reuses that flush, which predates
-    the word). Opening a turn lets the user barge in on a reply to a turn that was cut
+    the word), and for a word the server formats longer than `FLUSH_SETTLE_STEPS` (a
+    date, a phone number). Opening a turn lets the user barge in on a reply to a turn that was cut
     short; dropping the word would lose it.
-    Flush replies after a resume. A `flushed` for an eager flush only emits a preflight
+    Flush replies after a resume. A reply to an eager flush only emits a preflight
     while still in EAGER for that same flush; after a resume it is ignored (the words it
     returned were already emitted as interims).
     Flushes in flight. Every flush gets a fresh id. The server answers in order, so a
@@ -93,6 +105,7 @@ from .predictor import (
 from .profiles import TurnProfile
 from .scorer import Scorer
 from .signals import (
+    STEP_DURATION,
     EndOfStream,
     Flushed,
     Ready,
@@ -105,6 +118,7 @@ from .signals import (
 
 __all__ = [
     "FLUSH_REPLY_TIMEOUT",
+    "FLUSH_SETTLE_STEPS",
     "Action",
     "EndOfSpeech",
     "Final",
@@ -120,6 +134,12 @@ __all__ = [
 # Measured replies take about 0.32 s; steps stall during a flush and then catch up, so
 # this only fires when the server never answers.
 FLUSH_REPLY_TIMEOUT = 1.5
+# Steps after the reply to a pause flush before its words are all in (module docstring,
+# "Flush replies"). Live, 40 sentences at real-time pacing, responsive preset: the turn's
+# last word came k steps after `flushed` with k = 0 in 26 turns, 1 in 8, 2 in 2, 3 in 1,
+# and 5, 9, 10 for formatted numbers and dates. Counting on the 4th step covers k <= 3
+# and waits 95 ms median (118 ms p90): steps catch up at ~30 ms each after a reply.
+FLUSH_SETTLE_STEPS = 4
 # Flushes awaiting a reply. Only a server that never answers fills this; the oldest is
 # then forgotten.
 _MAX_PENDING_FLUSHES = 16
@@ -227,6 +247,8 @@ class TurnMachine:
         # pause scope: the flush sent in this pause, eager or commit
         self._pause_flush: int | None = None
         self._pause_flush_answered = False
+        # audio time of the step on which the pause flush's reply is complete
+        self._pause_flush_due: float | None = None
 
     @property
     def predictor(self) -> EndOfTurnPredictor:
@@ -324,6 +346,10 @@ class TurnMachine:
     # signal handling
 
     def _on_step(self, step: Step) -> None:
+        due = self._pause_flush_due
+        if due is not None and step.audio_time + TIME_EPSILON >= due:
+            # the words the reply promised are in: preflight, or end the committed turn
+            self._pause_flush_complete()
         if self.state is TurnState.COMMITTED:
             self._predictor.on_step(step)  # ignored while COMMITTED, but keeps the clock
             if step.audio_time - self._predictor.commit_time + TIME_EPSILON >= (
@@ -338,11 +364,10 @@ class TurnMachine:
             self._open_turn(decision.time)
         elif isinstance(decision, (Paused, Resumed)):
             # a flush from an earlier pause no longer covers the words to come
-            self._pause_flush = None
-            self._pause_flush_answered = False
+            self._forget_pause_flush()
         elif isinstance(decision, Eager):
+            self._forget_pause_flush()
             self._pause_flush = self._send_flush(_Purpose.EAGER)
-            self._pause_flush_answered = False
         elif isinstance(decision, EndOfTurn):
             self._commit()
 
@@ -372,8 +397,7 @@ class TurnMachine:
         elif isinstance(decision, Resumed):
             # a word spoken after the pause began; earlier words are the delayed tail of
             # the speech before the pause
-            self._pause_flush = None
-            self._pause_flush_answered = False
+            self._forget_pause_flush()
         self._emit_interim()
 
     # flush handling
@@ -396,14 +420,26 @@ class TurnMachine:
                 else:
                     self._answer_manual_flush(sent_at)
             elif pending_id == self._pause_flush:
-                self._pause_flush_answered = True
-                if self.state is TurnState.EAGER:
-                    self._emit_preflight()
-                elif self.state is TurnState.COMMITTED:
-                    # COMMITTED -> IDLE: every held word of the turn is in
-                    self._complete_turn()
+                # the turn's last word may still be on its way (module docstring)
+                self._pause_flush_due = self.audio_time + FLUSH_SETTLE_STEPS * STEP_DURATION
+                if FLUSH_SETTLE_STEPS == 0:
+                    self._pause_flush_complete()
             # else: a flush from a pause the speaker already resumed from; its words
             # were emitted as interims when they arrived
+
+    def _pause_flush_complete(self) -> None:
+        self._pause_flush_due = None
+        self._pause_flush_answered = True
+        if self.state is TurnState.EAGER:
+            self._emit_preflight()
+        elif self.state is TurnState.COMMITTED:
+            # COMMITTED -> IDLE: every held word of the turn is in
+            self._complete_turn()
+
+    def _forget_pause_flush(self) -> None:
+        self._pause_flush = None
+        self._pause_flush_answered = False
+        self._pause_flush_due = None
 
     def _answer_manual_flush(self, sent_at: float) -> None:
         if self.state is TurnState.IDLE:
@@ -422,7 +458,6 @@ class TurnMachine:
     def _commit(self) -> None:
         if self._pause_flush is None:
             self._pause_flush = self._send_flush(_Purpose.COMMIT)
-            self._pause_flush_answered = False
         elif self._pause_flush_answered:
             # COMMITTED -> IDLE at once: the eager flush already returned the words
             self._complete_turn()
@@ -436,8 +471,7 @@ class TurnMachine:
         self._predictor.on_turn_closed(next_turn_started=bool(held))
         self._words = held
         self._preflight_text = None
-        self._pause_flush = None
-        self._pause_flush_answered = False
+        self._forget_pause_flush()
         if held:
             # IDLE -> SPEAKING: the next turn began while the last one was committing
             self._open_turn(held[0].start)
@@ -457,8 +491,7 @@ class TurnMachine:
                 manual_pending = False
                 self._words = []
                 self._preflight_text = None
-                self._pause_flush = None
-                self._pause_flush_answered = False
+                self._forget_pause_flush()
                 self._turn_start = 0.0
                 break
             # any -> IDLE; held words open one more turn, closed by the next iteration

@@ -30,9 +30,12 @@ Latencies are in audio seconds from the annotated start of the end-of-turn silen
 
 - decision: the step at which the machine commits (PAUSED or EAGER -> COMMITTED);
 - delivery: when END_OF_SPEECH would reach the framework. The commit waits for the
-  reply to its flush unless an eager flush was already answered; a reply is modelled as
-  arriving `--flush-rtt` seconds of wall time after its flush was sent (measured at
-  real-time pacing by `live_check.py`). This is the one modelled quantity.
+  reply to its flush and the `FLUSH_SETTLE_STEPS` steps after it (machine docstring,
+  "Flush replies"), unless an eager flush's reply was already complete. A reply is
+  modelled as arriving `--flush-rtt` seconds of wall time after its flush was sent
+  (measured at real-time pacing by `live_check.py`); the steps after the flush point,
+  held back during the round trip, then arrive `CATCHUP_STEP` apart until they are
+  back to real time. These are the modelled quantities.
 
 False cut-offs, two kinds:
 
@@ -83,6 +86,7 @@ from common import (  # noqa: E402
 )
 
 from livekit.plugins.gradium.stt_v2.machine import (  # noqa: E402
+    FLUSH_SETTLE_STEPS,
     EndOfSpeech,
     Preflight,
     SendFlush,
@@ -100,6 +104,7 @@ from livekit.plugins.gradium.stt_v2.scorer import (  # noqa: E402
     load_weights,
 )
 from livekit.plugins.gradium.stt_v2.signals import (  # noqa: E402
+    STEP_DURATION,
     Flushed,
     Signal,
     Step,
@@ -115,6 +120,10 @@ MIN_SPAN = 0.1  # harness minimum silence span
 # Wall time from a flush to its `flushed`, at real-time pacing. Default from a
 # measurement (316 ms); `live_check.py` measures it and the reports name the value used.
 DEFAULT_FLUSH_RTT = 0.32
+# Wall time between steps while the server catches up on the audio it buffered during a
+# flush round trip: the first four steps after `flushed` came 28 ms apart (median; live,
+# real-time pacing, 158 flushes), then real time resumed.
+CATCHUP_STEP = 0.028
 DEFAULT_LEAD = 0.16
 FRAMEWORK_PREFLIGHT_LIMIT = 3  # PreemptiveGenerationOptions.max_retries default
 EAGERNESS = ("responsive", "balanced", "prudent")
@@ -414,7 +423,9 @@ def simulate(
             TurnState.EAGER,
         ):
             tr.pause_ends.append(now)
-        if is_step and prev is TurnState.SPEAKING and new is TurnState.PAUSED:
+        if is_step and new is TurnState.PAUSED and prev not in (TurnState.PAUSED, TurnState.EAGER):
+            # from SPEAKING, or from COMMITTED when the step that completed the turn also
+            # paused the next one
             tr.pauses.append(now)
             pause_flush_t = None
             preflight_this_pause = False
@@ -573,16 +584,20 @@ def score_turn(turn: Turn, tr: Trace, profile: TurnProfile, flush_rtt: float) ->
             if after:
                 c, flush_t, with_preflight = after[0]
                 ts.decision = c - start
-                ts.delivery = max(c, flush_t + flush_rtt) - start
+                settled = flush_t + FLUSH_SETTLE_STEPS * STEP_DURATION
+                end = _arrival(max(c, settled), flush_t, flush_rtt)
+                ts.delivery = end - start
                 if with_preflight:
-                    ts.preflight_lead = max(c, flush_t + flush_rtt) - (flush_t + flush_rtt)
+                    ts.preflight_lead = end - _arrival(settled, flush_t, flush_rtt)
             elif tr.commits and not any(o > tr.commits[-1][0] for o in tr.opens):
                 ts.ended_early = True
             else:
                 ts.never = True
                 base = tr.open_pause if tr.open_pause is not None else tr.last_step
                 ts.decision = max(base + profile.max_silence, tr.last_step) - start
-                ts.delivery = ts.decision + flush_rtt
+                commit = start + ts.decision
+                settled = commit + FLUSH_SETTLE_STEPS * STEP_DURATION
+                ts.delivery = _arrival(settled, commit, flush_rtt) - start
         if dur >= MIN_HOLD - EPS:
             # first PAUSED entry that covers the span's start, or enters inside it
             onset = _pause_onset(tr, start, end if label == "hold" else math.inf)
@@ -590,6 +605,16 @@ def score_turn(turn: Turn, tr: Trace, profile: TurnProfile, flush_rtt: float) ->
                 ts.pause_lag.append((label, onset - start))
     ts.speech_commits = sum(1 for flag in in_span if not flag)
     return ts
+
+
+def _arrival(audio_time: float, flush_t: float, flush_rtt: float) -> float:
+    """Wall time, on the audio clock, at which the step at `audio_time` arrives when a
+    flush was sent at `flush_t`: steps after the flush point wait for the reply, then
+    catch up `CATCHUP_STEP` apart, and never come before their audio was spoken."""
+    if audio_time <= flush_t + EPS:
+        return audio_time
+    behind = (audio_time - flush_t) / STEP_DURATION * CATCHUP_STEP
+    return max(audio_time, flush_t + flush_rtt + behind)
 
 
 def _pause_onset(tr: Trace, start: float, end: float) -> float | None:

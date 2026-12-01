@@ -94,12 +94,14 @@ class Driver:
         self.scorer = FakeScorer()
         self.machine = m.TurnMachine(dataclasses.replace(PROFILE, **knobs), self.scorer)
         self.t = 0.0
+        self.score = SPEECH
         self.actions: list[m.Action] = []
 
     def _record(self, actions: Sequence[m.Action]) -> None:
         self.actions.extend(actions)
 
     def steps(self, score: float, n: int = 1) -> Driver:
+        self.score = score
         for _ in range(n):
             self.t = round(self.t + signals.STEP_DURATION, 6)
             self._record(self.machine.on_signal(signals.Step(self.t, (score,) * 4)))
@@ -123,11 +125,15 @@ class Driver:
             self.word(w)
         return self
 
-    def flushed(self, flush_id: int | None = None) -> Driver:
-        """Answer `flush_id`, by default the last flush sent."""
+    def flushed(self, flush_id: int | None = None, *, settle: bool = True) -> Driver:
+        """Answer `flush_id`, by default the last flush sent. With `settle`, the server
+        goes on as it does after a reply: `FLUSH_SETTLE_STEPS` steps at the last score,
+        after which a reply to a pause flush is complete."""
         if flush_id is None:
             flush_id = self.of(m.SendFlush)[-1].flush_id
         self._record(self.machine.on_signal(signals.Flushed(flush_id)))
+        if settle:
+            self.steps(self.score, m.FLUSH_SETTLE_STEPS)
         return self
 
     def request_flush(self) -> Driver:
@@ -337,6 +343,29 @@ def test_max_silence_always_ends_the_turn(server_answers: bool) -> None:
     assert d.state is m.TurnState.IDLE
 
 
+@pytest.mark.parametrize("committed_first", [False, True])
+def test_last_word_sent_after_the_flush_reply_joins_the_preflight_and_final(
+    committed_first: bool,
+) -> None:
+    # Gradium answers a flush before sending the turn's last word when the flush closely
+    # follows the speech end: live, the word came 1 to 3 steps after `flushed`. A final
+    # without it gives the word to a second turn (two LLM requests, the first cancelled);
+    # a preflight without it starts a generation the word then cancels. Both wait.
+    d = _until_eager(Driver().speak("swap", "it", "for", "a"))
+    if committed_first:
+        d.steps(END)
+        assert d.state is m.TurnState.COMMITTED
+    d.flushed(settle=False).steps(d.score, m.FLUSH_SETTLE_STEPS - 1)
+    assert not d.of(m.Preflight) and not d.of(m.Final)
+    d.word("medium", start=0.1, stop=0.4).steps(d.score)
+    if not committed_first:
+        assert d.texts(m.Preflight) == ["swap it for a medium"]
+        d.steps(END)
+    assert d.texts(m.Final) == ["swap it for a medium"]
+    assert len(d.of(m.StartOfSpeech)) == 1
+    assert d.state is m.TurnState.IDLE
+
+
 def test_finalize_mid_pause_emits_every_received_word() -> None:
     # A reconnect, server end or end of input must not lose words already received,
     # including the delayed tail that arrives during the pause.
@@ -381,11 +410,12 @@ def test_manual_flush_is_always_answered_with_a_final(
     words: tuple[str, ...], expected: list[str]
 ) -> None:
     # commit_user_turn waits for a FINAL_TRANSCRIPT after its flush; it must get one,
-    # empty when nothing was heard, and an open turn must end with it.
+    # empty when nothing was heard, and an open turn must end with it. It must come at
+    # the reply, with no step after it: push-to-talk stops the audio before asking.
     d = Driver()
     if words:
         d.speak(*words)
-    d.request_flush().flushed()
+    d.request_flush().flushed(settle=False)
     assert d.texts(m.Final) == expected
     assert len(d.of(m.EndOfSpeech)) == (1 if words else 0)
     assert d.state is m.TurnState.IDLE
@@ -435,7 +465,8 @@ def test_words_after_the_commit_point_open_the_next_turn() -> None:
     # final, and a word spoken after the commit opens the next turn once it is emitted.
     d = Driver(preflight=False).speak("first").steps(HOLD).seconds(END, 0.3)
     commit_t = d.t
-    d.word("turn", start=commit_t - 0.5).word("second", start=commit_t + 0.1).flushed()
+    d.word("turn", start=commit_t - 0.5).word("second", start=commit_t + 0.1)
+    d.flushed(settle=False).steps(SPEECH, m.FLUSH_SETTLE_STEPS)
     assert d.texts(m.Final) == ["first turn"]
     assert len(d.of(m.StartOfSpeech)) == 2
     assert d.texts(m.Interim)[-1] == "second"
@@ -784,6 +815,7 @@ async def test_stream_flushes_once_and_preflight_matches_final() -> None:
         *srv.steps(HOLD),
         *srv.steps(LIKELY, 2),
         AwaitFlush(),
+        *srv.steps(LIKELY, m.FLUSH_SETTLE_STEPS),
         *srv.steps(END),
     ]
     ws = FakeWebSocket(script)
@@ -1195,7 +1227,7 @@ async def test_weights_update_mid_turn_takes_effect_when_the_turn_ends() -> None
         *srv.steps(HOLD),
         *srv.steps(LIKELY, 2),
         AwaitFlush(),
-        *srv.steps(END),
+        *srv.steps(END, m.FLUSH_SETTLE_STEPS),
     ]
     _, stream, _ = make_stream(FakeWebSocket(script))  # PROFILE pins the fallback
     async with stream:
