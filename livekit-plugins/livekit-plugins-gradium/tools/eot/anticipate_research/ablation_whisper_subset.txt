@@ -1,0 +1,119 @@
+
+== H=0.16 frames=speech gradium: AUC 0.864 AP 0.118; before end AUC 0.864 AP 0.118
+
+H=0.16 speech gradium
+     q    thr |  fired   <end | fire - end ms:   p10   p50   p90 | mid-turn/turn  holds hit
+ 0.950  0.078 |  67.0%  67.0% |                -900  -300   -60 |          2.59     35.0%
+ 0.980  0.124 |  40.3%  40.3% |                -838  -200   -40 |          1.11     18.4%
+ 0.990  0.170 |  26.1%  26.1% |                -780  -160   -40 |          0.57     10.5%
+
+== H=0.16 frames=speech gradium+words: AUC 0.868 AP 0.126; before end AUC 0.868 AP 0.126
+
+H=0.16 speech gradium+words
+     q    thr |  fired   <end | fire - end ms:   p10   p50   p90 | mid-turn/turn  holds hit
+ 0.950  0.077 |  66.5%  66.5% |                -900  -320   -60 |          2.49     33.6%
+ 0.980  0.124 |  39.1%  39.1% |                -820  -220   -40 |          1.04     17.4%
+ 0.990  0.177 |  25.7%  25.7% |                -772  -160   -40 |          0.52     10.4%
+
+== H=0.16 frames=speech energy: AUC 0.865 AP 0.121; before end AUC 0.865 AP 0.121
+
+H=0.16 speech energy
+     q    thr |  fired   <end | fire - end ms:   p10   p50   p90 | mid-turn/turn  holds hit
+ 0.950  0.100 |  74.8%  74.8% |                -860  -120   -40 |          3.57     69.5%
+ 0.980  0.146 |  44.6%  44.6% |                -740  -100   -20 |          1.56     34.0%
+ 0.990  0.170 |  25.5%  25.5% |                -698   -80   -20 |          0.79     18.1%
+
+== H=0.16 frames=speech whisper: AUC 0.927 AP 0.306; before end AUC 0.927 AP 0.306
+
+H=0.16 speech whisper
+     q    thr |  fired   <end | fire - end ms:   p10   p50   p90 | mid-turn/turn  holds hit
+ 0.950  0.078 |  81.7%  81.7% |                -740  -160   -40 |          1.80     40.6%
+ 0.980  0.200 |  57.1%  57.1% |                -460  -120   -40 |          0.74     21.1%
+ 0.990  0.334 |  38.5%  38.5% |                -326  -100   -20 |          0.34     10.5%
+
+== H=0.16 frames=speech energy+whisper: AUC 0.938 AP 0.345; before end AUC 0.938 AP 0.345
+
+H=0.16 speech energy+whisper
+     q    thr |  fired   <end | fire - end ms:   p10   p50   p90 | mid-turn/turn  holds hit
+ 0.950  0.077 |  87.5%  87.5% |                -760  -140   -40 |          2.13     46.1%
+ 0.980  0.219 |  63.4%  63.4% |                -440  -100   -40 |          0.84     23.6%
+ 0.990  0.363 |  42.7%  42.7% |                -300   -80   -20 |          0.39     11.9%
+
+== H=0.16 frames=speech fused (gradium+words+energy): AUC 0.918 AP 0.239; before end AUC 0.918 AP 0.239
+
+H=0.16 speech fused (gradium+words+energy)
+     q    thr |  fired   <end | fire - end ms:   p10   p50   p90 | mid-turn/turn  holds hit
+ 0.950  0.093 |  85.4%  85.4% |                -880  -160   -40 |          2.74     51.6%
+ 0.980  0.199 |  59.0%  59.0% |                -718  -100   -20 |          1.09     25.6%
+ 0.990  0.292 |  38.6%  38.6% |                -524   -80   -20 |          0.52     13.4%
+
+== H=0.16 frames=speech fused+whisper: AUC 0.951 AP 0.391; before end AUC 0.951 AP 0.391
+
+H=0.16 speech fused+whisper
+     q    thr |  fired   <end | fire - end ms:   p10   p50   p90 | mid-turn/turn  holds hit
+ 0.950  0.074 |  89.7%  89.7% |                -780  -160   -60 |          2.03     44.2%
+ 0.980  0.230 |  67.3%  67.3% |                -460  -100   -40 |          0.76     22.0%
+ 0.990  0.404 |  46.2%  46.2% |                -280   -80   -20 |          0.34     11.1%
+
+== H=0.24 frames=all gradium: AUC 0.915 AP 0.608; before end AUC 0.820 AP 0.097
+
+H=0.24 all gradium
+     q    thr |  fired   <end | fire - end ms:   p10   p50   p90 | mid-turn/turn  holds hit
+ 0.950  0.266 |  98.8%  56.9% |                -840   -60   240 |          2.18     39.2%
+ 0.970  0.349 |  98.2%  40.7% |                -640    40   300 |          1.42     30.5%
+ 0.980  0.417 |  97.0%  29.1% |                -426   116   340 |          0.97     24.5%
+ 0.990  0.535 |  92.4%  14.4% |                -100   200   380 |          0.50     15.8%
+
+== H=0.24 frames=all gradium+words: AUC 0.917 AP 0.613; before end AUC 0.822 AP 0.101
+
+H=0.24 all gradium+words
+     q    thr |  fired   <end | fire - end ms:   p10   p50   p90 | mid-turn/turn  holds hit
+ 0.950  0.267 |  98.8%  54.8% |                -840   -40   240 |          2.06     38.1%
+ 0.970  0.350 |  98.0%  40.0% |                -638    40   320 |          1.33     29.5%
+ 0.980  0.420 |  96.2%  29.2% |                -400   120   340 |          0.90     23.6%
+ 0.990  0.550 |  91.1%  15.2% |                -100   220   384 |          0.46     15.1%
+
+== H=0.24 frames=all energy: AUC 0.894 AP 0.502; before end AUC 0.738 AP 0.057
+
+H=0.24 all energy
+     q    thr |  fired   <end | fire - end ms:   p10   p50   p90 | mid-turn/turn  holds hit
+ 0.950  0.294 |  97.9%  21.2% |                -160    60   220 |          1.90     73.6%
+ 0.970  0.407 |  94.0%   8.2% |                   0   120   340 |          1.18     54.0%
+ 0.980  0.487 |  89.7%   4.9% |                  60   180   380 |          0.88     42.1%
+ 0.990  0.580 |  74.9%   2.0% |                 140   260   420 |          0.52     26.6%
+
+== H=0.24 frames=all whisper: AUC 0.941 AP 0.675; before end AUC 0.860 AP 0.153
+
+H=0.24 all whisper
+     q    thr |  fired   <end | fire - end ms:   p10   p50   p90 | mid-turn/turn  holds hit
+ 0.950  0.300 |  97.0%  63.0% |                -420   -60   120 |          1.27     43.1%
+ 0.970  0.450 |  92.9%  45.2% |                -234    -0   240 |          0.82     30.9%
+ 0.980  0.552 |  87.6%  33.0% |                -160    40   300 |          0.60     23.6%
+ 0.990  0.675 |  76.1%  19.2% |                -100   100   360 |          0.35     14.3%
+
+== H=0.24 frames=all energy+whisper: AUC 0.946 AP 0.705; before end AUC 0.869 AP 0.159
+
+H=0.24 all energy+whisper
+     q    thr |  fired   <end | fire - end ms:   p10   p50   p90 | mid-turn/turn  holds hit
+ 0.950  0.274 |  97.9%  70.6% |                -460   -64    80 |          1.43     44.9%
+ 0.970  0.424 |  95.0%  51.5% |                -240   -20   180 |          0.90     32.9%
+ 0.980  0.534 |  91.8%  38.1% |                -160    20   260 |          0.62     24.9%
+ 0.990  0.680 |  81.8%  20.3% |                 -80    80   340 |          0.34     15.0%
+
+== H=0.24 frames=all fused (gradium+words+energy): AUC 0.940 AP 0.704; before end AUC 0.848 AP 0.119
+
+H=0.24 all fused (gradium+words+energy)
+     q    thr |  fired   <end | fire - end ms:   p10   p50   p90 | mid-turn/turn  holds hit
+ 0.950  0.256 |  99.2%  68.0% |                -780   -60    80 |          1.87     52.2%
+ 0.970  0.393 |  98.4%  45.2% |                -438    -0   160 |          1.16     40.3%
+ 0.980  0.489 |  97.5%  29.2% |                -140    40   240 |          0.82     31.9%
+ 0.990  0.628 |  94.3%  11.5% |                 -20   120   320 |          0.45     20.1%
+
+== H=0.24 frames=all fused+whisper: AUC 0.958 AP 0.770; before end AUC 0.895 AP 0.206
+
+H=0.24 all fused+whisper
+     q    thr |  fired   <end | fire - end ms:   p10   p50   p90 | mid-turn/turn  holds hit
+ 0.950  0.243 |  98.8%  78.9% |                -660  -100    40 |          1.47     42.3%
+ 0.970  0.402 |  97.6%  61.7% |                -340   -40   120 |          0.88     30.4%
+ 0.980  0.533 |  96.4%  47.1% |                -200    -0   200 |          0.60     22.9%
+ 0.990  0.695 |  92.0%  26.1% |                -100    60   320 |          0.34     14.3%
