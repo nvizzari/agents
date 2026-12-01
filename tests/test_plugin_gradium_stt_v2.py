@@ -366,6 +366,172 @@ def test_last_word_sent_after_the_flush_reply_joins_the_preflight_and_final(
     assert d.state is m.TurnState.IDLE
 
 
+# ---------------------------------------------------------------------------
+# anticipation (the `anticipate` preset)
+
+
+def _anticipation_weights(**knobs: Any) -> Any:
+    """Anticipation weights whose score is 0.9 once the audio has been silent for 40 ms
+    and 0.05 otherwise: the machine's reaction to the score is what is under test."""
+    from livekit.plugins.gradium.stt_v2 import anticipation as an
+
+    column = an.ANTICIPATION_FEATURES.index("e_silrun")
+    tree = {
+        "feature": [0, -1, -1],
+        "threshold": [3.5, 0, 0],
+        "left": [1, -1, -1],
+        "right": [2, -1, -1],
+        "value": [0.0, -2.944, 2.197],
+    }
+    return an.AnticipationWeights.from_dict(
+        {
+            "format": an.FORMAT_VERSION,
+            "name": "test",
+            "model": "m",
+            "delay_in_frames": 10,
+            "horizon": 0.24,
+            "knobs": {
+                "flush_threshold": 0.5,
+                "arm_window": 0.32,
+                "flush_min_silence": 0.08,
+                "commit_threshold": 0.5,
+                "settle": 0.4,
+                "resume_steps": 2,
+                "max_flushes_per_turn": 2,
+                **knobs,
+            },
+            "forest": {
+                "features": [an.ANTICIPATION_FEATURES[column]],
+                "baseline": 0.0,
+                "trees": [tree],
+            },
+        }
+    )
+
+
+class AnticipatingDriver(Driver):
+    """`Driver` with an anticipator, fed the level of the audio before each step: `quiet`
+    steps are digital silence, others sound. Gradium's score stays at `SPEECH`, as it does
+    for the first 0.3 s of a real silence."""
+
+    def __init__(self, **knobs: Any) -> None:
+        super().__init__()
+        from livekit.plugins.gradium.stt_v2.anticipation import Anticipator
+
+        self.machine.set_anticipator(Anticipator(_anticipation_weights(**knobs)))
+        self.silent_frames = 0
+
+    def audio(self, *, quiet: bool, n: int = 1) -> AnticipatingDriver:
+        from livekit.plugins.gradium.stt_v2.anticipation import EnergyStep
+
+        for _ in range(n):
+            self.silent_frames = self.silent_frames + 8 if quiet else 0
+            t = round(self.t + signals.STEP_DURATION, 6)
+            level = -60.0 if quiet else -10.0
+            values = (
+                min(self.silent_frames, 100),
+                level,
+                level,
+                level,
+                0.0,
+                0.0 if quiet else 1.0,
+                level,
+                0.0,
+                level,
+            )
+            self.machine.on_energy(EnergyStep(t, tuple(float(v) for v in values)))
+            self.steps(SPEECH)
+        return self
+
+
+def test_anticipated_flush_waits_for_the_silence_that_brings_the_last_word() -> None:
+    # The anticipator flushes on the first silent steps, so Gradium sends the turn's last
+    # word after `flushed`, once it has processed 0.16 to 0.32 s of audio past it. A
+    # preflight or final emitted at the reply would give that word to a second turn:
+    # both wait until the audio has been silent for `settle`.
+    d = AnticipatingDriver().speak("swap", "it", "for", "a")
+    d.audio(quiet=False, n=3)
+    assert not d.of(m.SendFlush)
+    d.audio(quiet=True)  # 80 ms of silence (`flush_min_silence`): flush
+    assert d.state is m.TurnState.EAGER and len(d.of(m.SendFlush)) == 1
+    d.flushed(settle=False).audio(quiet=True, n=2)
+    assert not d.of(m.Preflight) and not d.of(m.Final)
+    d.word("medium", start=d.t - 0.4, stop=d.t - 0.24).audio(quiet=True, n=2)
+    assert d.texts(m.Final) == ["swap it for a medium"]
+    assert all(t == "swap it for a medium" for t in d.texts(m.Preflight))
+    assert len(d.of(m.StartOfSpeech)) == 1
+    assert d.state is m.TurnState.IDLE
+
+
+def test_anticipated_turn_ends_about_settle_after_the_silence_starts() -> None:
+    # The point of the preset: once the reply is in, the turn ends on the step at which
+    # the audio has been silent for `settle`, not 0.3 s later when Gradium's own score
+    # rises (it stays at SPEECH here).
+    d = AnticipatingDriver().speak("yes")
+    d.audio(quiet=False)
+    silence_start = d.t
+    d.audio(quiet=True).flushed(settle=False)
+    while not d.of(m.EndOfSpeech):
+        d.audio(quiet=True)
+    assert d.t - silence_start == pytest.approx(0.4, abs=1e-6)
+    assert d.texts(m.Final) == ["yes"]
+
+
+def test_sound_after_an_anticipated_flush_resumes_the_turn() -> None:
+    # The anticipator is wrong often: speech after its flush must resume the turn (and
+    # cancel the preflight through the next interim), not end it.
+    d = AnticipatingDriver().speak("I", "want").audio(quiet=True, n=2)
+    assert d.state is m.TurnState.EAGER
+    d.flushed(settle=False).audio(quiet=False, n=2)
+    assert d.state is m.TurnState.SPEAKING
+    d.word("two").audio(quiet=False)
+    assert not d.of(m.Final) and not d.of(m.EndOfSpeech)
+    assert d.texts(m.Interim)[-1] == "I want two"
+
+
+def test_anticipated_flushes_per_turn_are_capped() -> None:
+    # Each anticipated flush stalls the server's steps for a round trip: a speaker who
+    # keeps pausing must not trigger more than `max_flushes_per_turn`.
+    d = AnticipatingDriver(max_flushes_per_turn=2).speak("one")
+    for _ in range(4):
+        d.audio(quiet=True, n=2)
+        if d.of(m.SendFlush) and d.state is m.TurnState.EAGER:
+            d.flushed(settle=False)
+        d.audio(quiet=False, n=2)
+    assert len(d.of(m.SendFlush)) == 2
+    assert not d.of(m.Final)
+
+
+def test_anticipate_preset_is_responsive_plus_the_anticipator() -> None:
+    # `anticipate` must not change the knobs of the turn machine: without its anticipator
+    # (other weights, another server model) a stream runs exactly as `responsive`.
+    for kind in ("learned", "fallback"):
+        assert preset("anticipate", scorer=kind) == preset("responsive", scorer=kind)  # type: ignore[arg-type]
+
+
+def test_anticipation_overrides_are_validated_at_construction() -> None:
+    # A bad anticipation knob must fail when the provider is built, not leave a stream
+    # that quietly runs as `responsive`.
+    from livekit.plugins.gradium import STTv2
+
+    STTv2(api_key="k", eagerness="anticipate", anticipation_overrides={"flush_min_silence": 0.32})
+    with pytest.raises(ValueError):
+        STTv2(api_key="k", eagerness="anticipate", anticipation_overrides={"no_such": 1})
+    with pytest.raises(ValueError):
+        STTv2(api_key="k", eagerness="anticipate", anticipation_overrides={"settle": -1.0})
+
+
+def test_bundled_anticipation_weights_match_the_bundled_scorer() -> None:
+    # The anticipator reads Gradium's probabilities: the stream only runs it with a
+    # scorer trained on the same server model and delay. A mismatched bundle would
+    # silently turn the preset into `responsive`.
+    from livekit.plugins.gradium.stt_v2.anticipation import load_anticipation_weights
+    from livekit.plugins.gradium.stt_v2.scorer import load_weights
+
+    a, w = load_anticipation_weights(), load_weights("default")
+    assert (a.model, a.delay_in_frames) == (w.model, w.delay_in_frames)
+
+
 def test_finalize_mid_pause_emits_every_received_word() -> None:
     # A reconnect, server end or end of input must not lose words already received,
     # including the delayed tail that arrives during the pause.
@@ -1147,6 +1313,36 @@ async def test_stream_scores_the_audio_it_sends_with_the_acoustic_model() -> Non
     score, t = reported[0]
     assert t == pytest.approx(1.2)
     assert score is not None and 0.0 <= score <= 1.0
+
+
+@pytest.mark.parametrize("model_matches", [True, False])
+async def test_anticipate_runs_its_anticipator_only_on_the_model_it_was_trained_for(
+    model_matches: bool,
+) -> None:
+    # The anticipator reads Gradium's probabilities: on another server model it must not
+    # run (the stream behaves as `responsive`). When it runs, it must get the level of
+    # every frame sent, stamped on the connection's audio clock, including the audio
+    # sent before `ready` installed it.
+    from livekit.plugins.gradium.stt_v2.scorer import load_weights
+
+    model = load_weights("default").model if model_matches else "other-model"
+    gate = Gate()
+    ws = FakeWebSocket([gate, Server.ready(model), *Server.word("ok", 0.0, 0.2)])
+    _, stream, _ = make_stream(ws, pinned=False, eagerness="anticipate")
+    energy: list[float] = []
+    stream.machine.on_energy = lambda e: energy.append(e.time)  # type: ignore[method-assign]
+    async with stream:
+        for _ in range(3):
+            stream.push_frame(audio_frame())
+        while len(ws.sent_of("audio")) < 3:
+            await asyncio.sleep(0.01)
+        gate.release.set()
+        await collect(stream, until=is_type(SpeechEventType.INTERIM_TRANSCRIPT))
+        stream.push_frame(audio_frame())
+        while len(ws.sent_of("audio")) < 4:
+            await asyncio.sleep(0.01)
+        assert (stream.machine.predictor.anticipator is not None) == model_matches
+    assert energy == pytest.approx([0.08, 0.16, 0.24, 0.32])
 
 
 @pytest.mark.parametrize(

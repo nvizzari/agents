@@ -27,7 +27,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypedDict, get_args
 
-Eagerness = Literal["responsive", "balanced", "prudent"]
+Eagerness = Literal["responsive", "balanced", "prudent", "anticipate"]
+PRESET_LEVELS: tuple[str, ...] = ("responsive", "balanced", "prudent")
+"""The levels a preset table calibrates. `anticipate` is `responsive` plus the end-of-turn
+anticipator (`anticipation.py`), whose knobs live in its own weights file."""
 ScorerKind = Literal["learned", "fallback"]
 
 DEFAULT_MIN_SILENCE = 0.0
@@ -174,13 +177,13 @@ class PresetTable:
     """
 
     knobs: Mapping[str, Mapping[str, Any]]
-    """Eagerness level -> every knob of `TurnProfile` but `weights`, `delay_in_frames`
+    """Level of `PRESET_LEVELS` -> every knob of `TurnProfile` but `weights`, `delay_in_frames`
     and `min_silence`."""
     delay_in_frames: int
     """Model delay the table was calibrated at."""
 
     def __post_init__(self) -> None:
-        levels = set(get_args(Eagerness))
+        levels = set(PRESET_LEVELS)
         if set(self.knobs) != levels:
             raise ValueError(
                 f"presets must define exactly {sorted(levels)}, got {sorted(self.knobs)}"
@@ -211,10 +214,13 @@ class PresetTable:
             ValueError: An unknown level or knob, or a combination of knobs that breaks
                 the ordering or ranges documented on `TurnProfile`.
         """
-        if eagerness not in self.knobs:
-            raise ValueError(f"unknown eagerness {eagerness!r}, expected one of {list(self.knobs)}")
+        if eagerness not in get_args(Eagerness):
+            raise ValueError(
+                f"unknown eagerness {eagerness!r}, expected one of {list(get_args(Eagerness))}"
+            )
+        level = "responsive" if eagerness == "anticipate" else eagerness
         knobs: dict[str, Any] = {
-            **self.knobs[eagerness],
+            **self.knobs[level],
             "min_silence": DEFAULT_MIN_SILENCE,
             "delay_in_frames": self.delay_in_frames,
             "weights": weights,
@@ -322,7 +328,8 @@ def preset(
 
     Args:
         eagerness: False cut-off budget: "responsive" (10%), "balanced" (5%) or
-            "prudent" (2%).
+            "prudent" (2%). "anticipate" gives the knobs of "responsive": the stream
+            adds the anticipator.
         overrides: Knobs set on top of the preset.
         scorer: The scorer the thresholds are for.
         language: Picks the weight set of a file with one per language.

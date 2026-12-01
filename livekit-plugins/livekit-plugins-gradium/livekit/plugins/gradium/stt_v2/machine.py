@@ -15,6 +15,8 @@ Inputs:
     `on_acoustic_request(time)`, `on_acoustic(score, time)`: an acoustic score of the
         connection's audio, passed to the predictor (see `predictor`). Decisions only
         happen on steps, so these return no action.
+    `on_energy(energy)`: level features of the audio sent, for the anticipator of the
+        `anticipate` preset (see `predictor`, "Anticipation"). No action either.
 
 Outputs: a sequence of actions (`StartOfSpeech`, `Interim`, `Preflight`, `Final`,
 `EndOfSpeech`, `SendFlush`). The caller executes them in order.
@@ -92,6 +94,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TypeAlias
 
+from .anticipation import Anticipator, EnergyStep
 from .predictor import (
     TIME_EPSILON,
     Eager,
@@ -117,6 +120,7 @@ from .signals import (
 )
 
 __all__ = [
+    "ANTICIPATED_SETTLE_STEPS",
     "FLUSH_REPLY_TIMEOUT",
     "FLUSH_SETTLE_STEPS",
     "Action",
@@ -142,6 +146,9 @@ FLUSH_REPLY_TIMEOUT = 1.5
 # flush at 0.85, k <= 3 for plain words. Counting on the 5th step covers k <= 4; steps
 # catch up 28 ms apart after a reply, so each step of wait costs about 30 ms.
 FLUSH_SETTLE_STEPS = 5
+# Steps after the reply to an anticipated flush before it can count as complete; the
+# audio level decides the rest (module docstring, "Flush replies").
+ANTICIPATED_SETTLE_STEPS = 1
 # Flushes awaiting a reply. Only a server that never answers fills this; the oldest is
 # then forgotten.
 _MAX_PENDING_FLUSHES = 16
@@ -226,8 +233,10 @@ class _Word:
 class TurnMachine:
     """Turn-taking actions for one Gradium stream. See the module docstring."""
 
-    def __init__(self, profile: TurnProfile, scorer: Scorer) -> None:
-        self._predictor = EndOfTurnPredictor(profile, scorer)
+    def __init__(
+        self, profile: TurnProfile, scorer: Scorer, anticipator: Anticipator | None = None
+    ) -> None:
+        self._predictor = EndOfTurnPredictor(profile, scorer, anticipator)
         self._out: list[Action] = []
 
         # connection scope
@@ -251,6 +260,8 @@ class TurnMachine:
         self._pause_flush_answered = False
         # audio time of the step on which the pause flush's reply is complete
         self._pause_flush_due: float | None = None
+        # the pause flush was sent on anticipation (module docstring, "Flush replies")
+        self._pause_flush_anticipated = False
 
     @property
     def predictor(self) -> EndOfTurnPredictor:
@@ -287,6 +298,10 @@ class TurnMachine:
         """Replace the scorer, for new weights or a new server model."""
         self._predictor.set_scorer(scorer)
 
+    def set_anticipator(self, anticipator: Anticipator | None) -> None:
+        """Replace the anticipator; None stops anticipating."""
+        self._predictor.set_anticipator(anticipator)
+
     # inputs
 
     def on_signal(self, sig: Signal) -> Sequence[Action]:
@@ -320,6 +335,9 @@ class TurnMachine:
     def on_acoustic(self, score: float | None, audio_time: float) -> None:
         self._predictor.on_acoustic(score, audio_time)
 
+    def on_energy(self, energy: EnergyStep) -> None:
+        self._predictor.on_energy(energy)
+
     def request_flush(self) -> Sequence[Action]:
         """The framework asked to finalise what was heard (`manual_flush=True`).
 
@@ -349,7 +367,11 @@ class TurnMachine:
 
     def _on_step(self, step: Step) -> None:
         due = self._pause_flush_due
-        if due is not None and step.audio_time + TIME_EPSILON >= due:
+        if (
+            due is not None
+            and step.audio_time + TIME_EPSILON >= due
+            and (not self._pause_flush_anticipated or self.state is TurnState.COMMITTED)
+        ):
             # the words the reply promised are in: preflight, or end the committed turn
             self._pause_flush_complete()
         if self.state is TurnState.COMMITTED:
@@ -360,7 +382,25 @@ class TurnMachine:
                 # COMMITTED -> IDLE: the flush reply never came; emit what we have
                 self._complete_turn()
             return
+        self._decide(step)
+        due = self._pause_flush_due
+        if (
+            self._pause_flush_anticipated
+            and due is not None
+            and step.audio_time + TIME_EPSILON >= due
+            and self._anticipated_reply_settled()
+        ):
+            # read after the step's decision: it needs this step's audio level
+            self._pause_flush_complete()
 
+    def _anticipated_reply_settled(self) -> bool:
+        if self.state is TurnState.COMMITTED:
+            return True
+        anticipator = self._predictor.anticipator
+        settle = anticipator.knobs.settle if anticipator is not None else 0.0
+        return self._predictor.silence() + TIME_EPSILON >= settle
+
+    def _decide(self, step: Step) -> None:
         decision = self._predictor.on_step(step)
         if isinstance(decision, TurnStarted):
             self._open_turn(decision.time)
@@ -368,8 +408,12 @@ class TurnMachine:
             # a flush from an earlier pause no longer covers the words to come
             self._forget_pause_flush()
         elif isinstance(decision, Eager):
+            if decision.opened is not None:
+                # IDLE -> EAGER on anticipation: the turn opens before any of its words
+                self._open_turn(decision.opened)
             self._forget_pause_flush()
             self._pause_flush = self._send_flush(_Purpose.EAGER)
+            self._pause_flush_anticipated = self._predictor.anticipated
         elif isinstance(decision, EndOfTurn):
             self._commit()
 
@@ -423,8 +467,13 @@ class TurnMachine:
                     self._answer_manual_flush(sent_at)
             elif pending_id == self._pause_flush:
                 # the turn's last word may still be on its way (module docstring)
-                self._pause_flush_due = self.audio_time + FLUSH_SETTLE_STEPS * STEP_DURATION
-                if FLUSH_SETTLE_STEPS == 0:
+                steps = (
+                    ANTICIPATED_SETTLE_STEPS
+                    if self._pause_flush_anticipated
+                    else (FLUSH_SETTLE_STEPS)
+                )
+                self._pause_flush_due = self.audio_time + steps * STEP_DURATION
+                if steps == 0:
                     self._pause_flush_complete()
             # else: a flush from a pause the speaker already resumed from; its words
             # were emitted as interims when they arrived
@@ -442,6 +491,7 @@ class TurnMachine:
         self._pause_flush = None
         self._pause_flush_answered = False
         self._pause_flush_due = None
+        self._pause_flush_anticipated = False
 
     def _answer_manual_flush(self, sent_at: float) -> None:
         if self.state is TurnState.IDLE:

@@ -382,3 +382,91 @@ def _read_npz(path: Path) -> dict[str, np.ndarray]:
     # each lookup on an NpzFile reads and decompresses its array again: read each once
     with np.load(path, allow_pickle=False) as data:
         return {k: data[k] for k in data.files}
+
+
+# --- audio level, for the anticipator ------------------------------------------------
+
+
+def _energy_turns(args: tuple[str, list[str]]) -> list[tuple[str, np.ndarray, np.ndarray]]:
+    from livekit.plugins.gradium.stt_v2.anticipation import EnergyTrack
+
+    lang, ids = args
+    wanted = set(ids)
+    out = []
+    for row in iter_rows(lang, ["id", "audio"]):
+        if row["id"] not in wanted:
+            continue
+        pcm = turn_pcm(row)
+        track = EnergyTrack()
+        steps = [e for i in range(0, len(pcm), 1920) for e in track.push(pcm[i : i + 1920])]
+        out.append(
+            (
+                row["id"],
+                np.array([e.time for e in steps]),
+                np.array([e.values for e in steps], dtype=np.float32).reshape(len(steps), -1),
+            )
+        )
+    return out
+
+
+def energy_steps(
+    langs: Iterable[str], workers: int = 8
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """The anticipator's level features (`anticipation.EnergyTrack`) at every step
+    boundary of each turn's clean audio: id -> (times, values).
+
+    Computed with the plugin's own code and cached under
+    `data/derived/energy/<lang>.npz`. Delete the cache when `EnergyTrack` changes.
+    """
+    out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for lang in langs:
+        path = DATA_DIR / "derived" / "energy" / f"{lang}.npz"
+        if not path.exists():
+            ids = sorted({str(r["id"]) for r in iter_rows(lang, ["id"])})
+            chunks = [list(c) for c in np.array_split(np.array(ids), max(1, len(ids) // 100))]
+            with multiprocessing.get_context("spawn").Pool(workers) as pool:
+                found = [
+                    e for part in pool.map(_energy_turns, [(lang, c) for c in chunks]) for e in part
+                ]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            lengths = np.array([len(e[1]) for e in found])
+            np.savez(
+                path,
+                ids=np.array([e[0] for e in found]),
+                lengths=lengths,
+                times=np.concatenate([e[1] for e in found]),
+                values=np.concatenate([e[2] for e in found]),
+            )
+        data = _read_npz(path)
+        bounds = np.concatenate(([0], np.cumsum(data["lengths"])))
+        for k, turn in enumerate(data["ids"].tolist()):
+            a, b = bounds[k], bounds[k + 1]
+            out[turn] = (data["times"][a:b], data["values"][a:b])
+    return out
+
+
+class EnergyFeed:
+    """A turn's level features, handed out before the step they describe (the plugin
+    computes them when it sends the audio, ahead of the steps it receives)."""
+
+    def __init__(self, energy: tuple[np.ndarray, np.ndarray] | None) -> None:
+        from livekit.plugins.gradium.stt_v2.anticipation import EnergyStep
+
+        self._steps = (
+            [
+                EnergyStep(float(t), tuple(float(v) for v in row))
+                for t, row in zip(*energy, strict=True)
+            ]
+            if energy is not None
+            else []
+        )
+        self._next = 0
+
+    def due(self, audio_time: float) -> list[Any]:
+        start = self._next
+        while (
+            self._next < len(self._steps)
+            and self._steps[self._next].time <= audio_time + ACOUSTIC_TIME_TOLERANCE
+        ):
+            self._next += 1
+        return self._steps[start : self._next]

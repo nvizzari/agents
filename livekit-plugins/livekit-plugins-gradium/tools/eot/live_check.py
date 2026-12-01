@@ -169,6 +169,7 @@ async def run_turn(
         eagerness=args.eagerness,
         overrides=_parse_overrides(args.set),
         language=language_hint(str(row["language"])),
+        anticipation_overrides=_parse_overrides(args.anticipate_set),
     )
     stream = provider.stream(conn_options=APIConnectOptions(max_retry=3, timeout=10))
     stream.start_time_offset = OFFSET
@@ -337,7 +338,8 @@ async def main_async(args: argparse.Namespace) -> None:
 
         async def one(i: int, row: dict[str, Any]) -> None:
             async with sem:
-                runs.append(await run_turn(row, SCENARIOS[i % len(SCENARIOS)], http, key, args))
+                scenarios = args.scenarios or SCENARIOS
+                runs.append(await run_turn(row, scenarios[i % len(scenarios)], http, key, args))
 
         await asyncio.gather(*(one(i, r) for i, r in enumerate(rows)))
     with (out_dir / "events.jsonl").open("w") as f:
@@ -347,7 +349,10 @@ async def main_async(args: argparse.Namespace) -> None:
 
 
 def report(runs: list[TurnRun], args: argparse.Namespace) -> None:
-    print(f"{len(runs)} turns, eagerness {args.eagerness}, overrides {args.set or 'none'}")
+    print(
+        f"{len(runs)} turns, eagerness {args.eagerness}, overrides {args.set or 'none'}, "
+        f"anticipation overrides {args.anticipate_set or 'none'}"
+    )
     for scenario in SCENARIOS:
         sub = [r for r in runs if r.scenario == scenario]
         bad = [r for r in sub if r.problems]
@@ -378,6 +383,20 @@ def report(runs: list[TurnRun], args: argparse.Namespace) -> None:
             f"plain turns: END_OF_SPEECH after the annotated end-of-turn silence start, wall "
             f"time: n={len(a)}, p50 {np.median(a):.0f} ms, p90 {np.quantile(a, 0.9):.0f} ms"
         )
+    # a final that lost the turn's last word: the word opens another turn, whose final
+    # comes after the end-of-turn END_OF_SPEECH
+    split = 0
+    plain = [r for r in runs if r.scenario == "plain" and r.eot_start is not None]
+    for r in plain:
+        ends = [e.wall for e in r.events if e.type == E.END_OF_SPEECH.value]
+        first = next((w for w in ends if w >= r.eot_start), None)
+        if first is not None and any(
+            e.type == E.FINAL_TRANSCRIPT.value and e.text and e.wall > first for e in r.events
+        ):
+            split += 1
+    print(
+        f"plain turns whose end was followed by another final (a lost tail): {split}/{len(plain)}"
+    )
 
 
 def main() -> None:
@@ -388,8 +407,18 @@ def main() -> None:
     ap.add_argument("--tail", type=float, default=2.5, help="silence pushed after the audio")
     ap.add_argument("--eagerness", default="balanced")
     ap.add_argument("--set", nargs="*", default=[], metavar="KNOB=VALUE")
+    ap.add_argument(
+        "--anticipate-set",
+        nargs="*",
+        default=[],
+        metavar="KNOB=VALUE",
+        help="anticipation knobs, with --eagerness anticipate",
+    )
     ap.add_argument("--concurrency", type=int, default=6)
     ap.add_argument("--run", default="check")
+    ap.add_argument(
+        "--scenarios", nargs="+", choices=SCENARIOS, help="assigned round-robin; default all"
+    )
     asyncio.run(main_async(ap.parse_args()))
 
 

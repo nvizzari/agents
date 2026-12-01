@@ -29,7 +29,7 @@ import dataclasses
 import json
 import os
 import weakref
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -54,6 +54,12 @@ from ..log import log_server_message, logger
 from ..models import LogLevel
 from ..tts import _close_error
 from . import acoustic, signals
+from .anticipation import (
+    AnticipationWeights,
+    Anticipator,
+    EnergyTrack,
+    load_anticipation_weights,
+)
 from .machine import (
     Action,
     EndOfSpeech,
@@ -255,6 +261,7 @@ class STTv2(stt.STT):
         gradium_api: str | None = None,
         model_name: str = "default",
         http_session: aiohttp.ClientSession | None = None,
+        anticipation_overrides: Mapping[str, Any] | None = None,
     ) -> None:
         """Gradium STT whose turn detection is a client-side state machine.
 
@@ -265,7 +272,12 @@ class STTv2(stt.STT):
         Args:
             eagerness: How much false cut-off risk buys latency: "responsive" (10%
                 budget), "balanced" (5%) or "prudent" (2%). In background noise, pick
-                one level stricter than in quiet.
+                one level stricter than in quiet. "anticipate" (experimental) is
+                "responsive" plus an end-of-turn anticipator that reads the level of the
+                audio sent: it flushes on the first silent steps of a likely end, about
+                0.3 s earlier than "responsive", for more false cut-offs and wasted
+                preflights. It needs the learned weights it was trained with
+                (`weights/anticipate.json`); otherwise it runs as "responsive".
             overrides: Turn knobs to set on top of the preset; see `TurnProfile`. They
                 apply whichever scorer runs (learned, or the fallback). The knobs follow
                 the state machine and may change between releases. The threshold knobs
@@ -297,6 +309,13 @@ class STTv2(stt.STT):
                 https://docs.gradium.ai/api-reference/endpoint/stt-websocket.
             model_name: Server model name sent in the setup message.
             http_session: Session used for the websocket; the job's by default.
+            anticipation_overrides: With `eagerness="anticipate"`, knobs of the
+                anticipator to set on top of its weights file (`AnticipationKnobs`), e.g.
+                `{"flush_min_silence": 0.32}`: a later flush loses the turn's last word
+                less often, for more latency.
+
+        Raises:
+            ValueError: Invalid knobs or anticipation overrides.
         """
         super().__init__(
             capabilities=stt.STTCapabilities(
@@ -336,6 +355,10 @@ class STTv2(stt.STT):
         )
         self._session = http_session
         self._streams = weakref.WeakSet[SpeechStream]()
+        self._anticipation_overrides = dict(anticipation_overrides or {})
+        if self._anticipation_overrides:
+            # fail here rather than as a stream that silently runs `responsive`
+            _with_overrides(load_anticipation_weights(), self._anticipation_overrides)
 
     @property
     def model(self) -> str:
@@ -385,6 +408,7 @@ class STTv2(stt.STT):
             url=self._url,
             model_name=self._model_name,
             http_session=self._ensure_session(),
+            anticipation_overrides=self._anticipation_overrides,
         )
         self._streams.add(stream)
         return stream
@@ -471,6 +495,7 @@ class SpeechStream(stt.SpeechStream):
         url: str,
         model_name: str,
         http_session: aiohttp.ClientSession,
+        anticipation_overrides: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(stt=stt, conn_options=conn_options, sample_rate=SAMPLE_RATE)
         self._settings = settings
@@ -495,6 +520,11 @@ class SpeechStream(stt.SpeechStream):
         # extra is installed
         self._tail: acoustic.AudioTail | None = None
         self._acoustic_tasks: set[asyncio.Task[None]] = set()
+        # level features of the audio sent on the current connection, for the anticipator
+        self._energy = EnergyTrack()
+        self._anticipation_overrides = dict(anticipation_overrides or {})
+        self._anticipation: AnticipationWeights | None = None
+        self._anticipation_failure_logged = False
         # bumped by each update that needs a new connection
         self._generation = 0
         self._malformed_logged = False
@@ -556,6 +586,7 @@ class SpeechStream(stt.SpeechStream):
         self._settings = new
         if profile is not None:
             self._machine.profile = profile
+        self._sync_anticipator()
         ready = self._server_ready
         if reload and ready is not None:
             if self._scorer_task is not None:
@@ -635,6 +666,7 @@ class SpeechStream(stt.SpeechStream):
         self._machine.set_scorer(scorer)
         self._machine.profile = self._settings.profile_for(scorer)
         self._acoustic = loaded.model
+        self._sync_anticipator()
         logger.debug("Gradium scorer %s for model %s", scorer.name, ready.model)
         mistuned = self._settings.mistuned_overrides(scorer)
         if mistuned:
@@ -645,6 +677,45 @@ class SpeechStream(stt.SpeechStream):
                 self._settings.overrides_tuned_for,
                 scorer.name,
             )
+
+    def _sync_anticipator(self) -> None:
+        """Run the anticipator when the `anticipate` preset asks for it and the scorer in
+        use reads the server model and delay it was trained on; stop it otherwise."""
+        weights = self._anticipation_weights()
+        current = self._machine.predictor.anticipator
+        if weights is None:
+            if current is not None:
+                self._machine.set_anticipator(None)
+            return
+        if current is None or current.weights is not weights:
+            self._machine.set_anticipator(Anticipator(weights))
+
+    def _anticipation_weights(self) -> AnticipationWeights | None:
+        scorer = self._machine.scorer
+        if self._settings.eagerness != "anticipate" or not isinstance(scorer, LearnedScorer):
+            return None
+        try:
+            loaded = load_anticipation_weights()
+            weights = self._anticipation
+            if weights is None or weights.meta is not loaded.meta:
+                weights = self._anticipation = _with_overrides(loaded, self._anticipation_overrides)
+        except (OSError, ValueError) as e:
+            reason = f"its weights are unusable ({e})"
+        else:
+            if (weights.model, weights.delay_in_frames) == (
+                scorer.weights.model,
+                scorer.weights.delay_in_frames,
+            ):
+                return weights
+            reason = (
+                f"it was trained for model {weights.model!r} at delay "
+                f"{weights.delay_in_frames}, the scorer reads {scorer.weights.model!r} at "
+                f"delay {scorer.weights.delay_in_frames}"
+            )
+        if not self._anticipation_failure_logged:
+            self._anticipation_failure_logged = True
+            logger.warning("Gradium anticipation off, running as 'responsive': %s", reason)
+        return None
 
     # connection
 
@@ -669,6 +740,7 @@ class SpeechStream(stt.SpeechStream):
             # follows the audio from the connection's first sample, before `ready` says
             # whether the scorer has an acoustic model
             self._tail = acoustic.AudioTail() if acoustic.runtime_available() else None
+            self._energy = EnergyTrack()
             ended = False
             try:
                 await self._run_connection(ws, conn)
@@ -786,9 +858,15 @@ class SpeechStream(stt.SpeechStream):
     async def _send_audio(
         self, ws: aiohttp.ClientWebSocketResponse, frames: list[rtc.AudioFrame]
     ) -> bool:
-        """Send `frames`, and run the acoustic trigger on them once sent."""
+        """Send `frames`, and run the acoustic trigger and the level features on them
+        once sent."""
         if not await _send_audio(ws, frames):
             return False
+        # followed from the connection's first sample, so its clock is the steps' even
+        # when the anticipator starts later (once `ready` names the model)
+        for frame in frames:
+            for energy in self._energy.push(frame.data):
+                self._machine.on_energy(energy)
         tail = self._tail
         if tail is None:
             return True
@@ -941,6 +1019,18 @@ class SpeechStream(stt.SpeechStream):
                 )
             with contextlib.suppress(utils.aio.ChanClosed):
                 self._event_ch.send_nowait(event)
+
+
+def _with_overrides(
+    weights: AnticipationWeights, overrides: Mapping[str, Any]
+) -> AnticipationWeights:
+    if not overrides:
+        return weights
+    try:
+        knobs = dataclasses.replace(weights.knobs, **overrides)
+    except TypeError as e:  # an unknown knob
+        raise ValueError(f"unknown anticipation knobs: {e}") from e
+    return dataclasses.replace(weights, knobs=knobs)
 
 
 def _load_scorer(

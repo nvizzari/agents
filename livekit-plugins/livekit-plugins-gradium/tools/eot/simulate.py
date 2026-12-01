@@ -77,7 +77,9 @@ from common import (  # noqa: E402
     FLUSH_SENT,
     LANGUAGES,
     AcousticFeed,
+    EnergyFeed,
     acoustic_events,
+    energy_steps,
     iter_rows,
     parse_overrides,
     raw_path,
@@ -85,6 +87,11 @@ from common import (  # noqa: E402
     turn_profile,
 )
 
+from livekit.plugins.gradium.stt_v2.anticipation import (  # noqa: E402
+    AnticipationWeights,
+    Anticipator,
+    load_anticipation_weights,
+)
 from livekit.plugins.gradium.stt_v2.machine import (  # noqa: E402
     FLUSH_SETTLE_STEPS,
     EndOfSpeech,
@@ -125,6 +132,15 @@ DEFAULT_FLUSH_RTT = 0.32
 # real-time pacing, 158 flushes), then real time resumed.
 CATCHUP_STEP = 0.028
 DEFAULT_LEAD = 0.16
+# Audio past a word's end the server must have received before a flush returns that
+# word (`--flush-word-margin`). Live, with flushes 0 to 0.14 s after the annotated
+# silence start, the last word missed the reply in 9 of 21 turns and came with the
+# normal delay (0.85 to 0.93 s after it), never when the flush came 0.15 s or more after
+# it; Gradium sends a word after processing 0.16 to 0.32 s past its end. 0 keeps the
+# original model: every word that starts before the flush point.
+FLUSH_WORD_MARGIN = 0.0
+# Audio replayed after a turn ends, with a margin, to catch the words its flush missed.
+LATE_WORD_WINDOW = 1.2
 FRAMEWORK_PREFLIGHT_LIMIT = 3  # PreemptiveGenerationOptions.max_retries default
 EAGERNESS = ("responsive", "balanced", "prudent")
 BUDGETS = {"responsive": 0.10, "balanced": 0.05, "prudent": 0.02}
@@ -150,6 +166,8 @@ class Turn:
     acoustic: list[tuple[float, float | None]] = field(default_factory=list)
     """Acoustic events on the turn's audio, scored by the weights' head (`--scorer
     acoustic`); see `common.Driver`."""
+    energy: tuple[Any, Any] | None = None
+    """The anticipator's level features of the turn's audio (`--anticipate`)."""
 
 
 def attach_acoustic(turns: Sequence[Turn], weights: Weights) -> None:
@@ -362,8 +380,13 @@ class Trace:
     """PAUSED entries."""
     pause_ends: list[float] = field(default_factory=list)
     """When each pause in `pauses` ended (resume or commit); inf while still open."""
-    commits: list[tuple[float, float, bool]] = field(default_factory=list)
-    """(commit time, time the flush serving it was sent, preflight emitted in this pause)."""
+    commits: list[tuple[float, float, bool, bool]] = field(default_factory=list)
+    """(commit time, time the flush serving it was sent, preflight emitted in this pause,
+    that flush was sent on anticipation)."""
+    ends: list[float] = field(default_factory=list)
+    """Steps on which END_OF_SPEECH was emitted."""
+    words: list[tuple[float, float]] = field(default_factory=list)
+    """(audio time when fed to the machine, word start) of every word."""
     eagers: list[float] = field(default_factory=list)
     preflights: list[float] = field(default_factory=list)
     """Eager flush time behind each emitted preflight."""
@@ -389,6 +412,7 @@ def simulate(
     lead: float = DEFAULT_LEAD,
     stop_after: float | None = None,
     observer: Observer | None = None,
+    anticipator: Anticipator | None = None,
 ) -> Trace:
     """Drive the plugin's `TurnMachine` over one recorded turn.
 
@@ -399,39 +423,47 @@ def simulate(
     included, with the audio time, the signal, the state before and after, and the
     actions the machine returned (`visualize.py` draws them).
     """
-    machine = TurnMachine(profile, scorer)
+    machine = TurnMachine(profile, scorer, anticipator)
     tr = Trace()
     stream = turn.stream
     consumed: set[int] = set()
     pending: list[tuple[int, float]] = []  # passive replay: flushes awaiting a reply
     expected_flushes: list[int] = []  # lockstep replay: flushes the machine just sent
     pause_flush_t: float | None = None
+    pause_anticipated = False
     preflight_this_pause = False
     preflights_this_turn = 0
     now = 0.0
 
     def feed(sig: Signal) -> None:
-        nonlocal pause_flush_t, preflight_this_pause, preflights_this_turn
+        nonlocal pause_flush_t, pause_anticipated, preflight_this_pause, preflights_this_turn
         prev = machine.state
         actions = machine.on_signal(sig)
         new = machine.state
         if observer is not None:
             observer(now, sig, prev, new, actions)
         is_step = isinstance(sig, Step)
+        if isinstance(sig, Word) and sig.text.strip():
+            tr.words.append((now, sig.start_time))
         if prev in (TurnState.PAUSED, TurnState.EAGER) and new not in (
             TurnState.PAUSED,
             TurnState.EAGER,
         ):
             tr.pause_ends.append(now)
-        if is_step and new is TurnState.PAUSED and prev not in (TurnState.PAUSED, TurnState.EAGER):
-            # from SPEAKING, or from COMMITTED when the step that completed the turn also
-            # paused the next one
+        if (
+            is_step
+            and new in (TurnState.PAUSED, TurnState.EAGER)
+            and prev not in (TurnState.PAUSED, TurnState.EAGER)
+        ):
+            # from SPEAKING (straight to EAGER on anticipation), or from COMMITTED when
+            # the step that completed the turn also paused the next one
             tr.pauses.append(now)
             pause_flush_t = None
             preflight_this_pause = False
-        if prev is TurnState.PAUSED and new is TurnState.EAGER:
+        if prev is not TurnState.EAGER and new is TurnState.EAGER:
             tr.eagers.append(now)
             pause_flush_t = now
+            pause_anticipated = machine.predictor.anticipated
         for a in actions:
             if isinstance(a, SendFlush):
                 if turn.lockstep:
@@ -452,22 +484,29 @@ def simulate(
             and (new is TurnState.COMMITTED or ended)
         ):
             flush_t = pause_flush_t if pause_flush_t is not None else now
-            tr.commits.append((now, flush_t, preflight_this_pause))
+            anticipated = pause_anticipated and pause_flush_t is not None
+            tr.commits.append((now, flush_t, preflight_this_pause, anticipated))
         if prev is TurnState.EAGER and new is TurnState.SPEAKING:
             if preflight_this_pause:
                 tr.wasted += 1
             pause_flush_t = None
+            pause_anticipated = False
             preflight_this_pause = False
         if ended:
+            tr.ends.append(now)
             preflights_this_turn = 0
             pause_flush_t = None
+            pause_anticipated = False
             preflight_this_pause = False
 
     acoustic = AcousticFeed(turn.acoustic)
+    energy = EnergyFeed(turn.energy if anticipator is not None else None)
     for i, item in enumerate(stream):
         if i in consumed:
             continue
         if isinstance(item, Step):
+            for e in energy.due(item.audio_time):
+                machine.on_energy(e)
             for when, score in acoustic.due(item.audio_time):
                 if score is not None:
                     machine.on_acoustic_request(when)
@@ -486,7 +525,18 @@ def simulate(
         if isinstance(item, Step):
             now = tr.last_step = item.audio_time
         feed(item)
-        if stop_after is not None and tr.commits and tr.commits[-1][0] >= stop_after - EPS:
+        if (
+            stop_after is not None
+            and tr.commits
+            and tr.commits[-1][0] >= stop_after - EPS
+            # an anticipated reply completes on a later step: wait for the turn's end
+            and (not tr.commits[-1][3] or (tr.ends and tr.ends[-1] >= tr.commits[-1][0] - EPS))
+            # a word the flush did not return comes with the model delay: keep replaying
+            # long enough to see it (`TurnScore.lost_tail`)
+            and (
+                FLUSH_WORD_MARGIN <= 0 or (tr.ends and now >= tr.ends[-1] + LATE_WORD_WINDOW - EPS)
+            )
+        ):
             return tr
         if isinstance(item, Step) and pending:
             replies = [p for p in pending if p[1] < now - EPS]
@@ -511,7 +561,9 @@ def _deliver_held_words(
     consumed: set[int],
     feed: Callable[[Signal], None],
 ) -> None:
-    """What a flush returns: recorded words starting before `cutoff`, moved forward."""
+    """What a flush returns: recorded words starting before `cutoff`, moved forward;
+    with `FLUSH_WORD_MARGIN`, only those that also end that much before it (the others
+    arrive when the recording has them)."""
     for j in range(i + 1, len(stream)):
         if j in consumed:
             continue
@@ -519,6 +571,13 @@ def _deliver_held_words(
         if not isinstance(sig, Word):
             continue
         if sig.start_time >= cutoff:
+            return
+        nxt = stream[j + 1] if j + 1 < len(stream) else None
+        if (
+            FLUSH_WORD_MARGIN > 0
+            and isinstance(nxt, WordEnd)
+            and nxt.stop_time > cutoff - FLUSH_WORD_MARGIN + EPS
+        ):
             return
         consumed.add(j)
         feed(sig)
@@ -551,6 +610,9 @@ class TurnScore:
     """A false cut-off happened earlier in the turn: later spans are approximate."""
     diverged: bool = False
     pause_lag: list[tuple[str, float]] = field(default_factory=list)
+    lost_tail: bool = False
+    """A word that started before the end-of-turn silence reached the machine after the
+    turn ended there: the final lacked it, and it opened another turn."""
 
 
 def score_turn(turn: Turn, tr: Trace, profile: TurnProfile, flush_rtt: float) -> TurnScore:
@@ -582,9 +644,17 @@ def score_turn(turn: Turn, tr: Trace, profile: TurnProfile, flush_rtt: float) ->
             ts.after_cut = any(c < start - EPS for c in commit_times)
             after = [c for c in tr.commits if c[0] >= start - EPS]
             if after:
-                c, flush_t, with_preflight = after[0]
+                c, flush_t, with_preflight, anticipated = after[0]
                 ts.decision = c - start
+                end_step = next((e for e in tr.ends if e >= c - EPS), None)
+                ts.lost_tail = end_step is not None and any(
+                    fed > end_step + EPS and w_start < start - EPS for fed, w_start in tr.words
+                )
                 settled = flush_t + FLUSH_SETTLE_STEPS * STEP_DURATION
+                if anticipated:
+                    # the reply completes on a step the audio level picks: the one the
+                    # turn ended on (machine docstring, "Flush replies")
+                    settled = next((e for e in tr.ends if e >= c - EPS), c)
                 end = _arrival(max(c, settled), flush_t, flush_rtt)
                 ts.delivery = end - start
                 if with_preflight:
@@ -603,7 +673,13 @@ def score_turn(turn: Turn, tr: Trace, profile: TurnProfile, flush_rtt: float) ->
             onset = _pause_onset(tr, start, end if label == "hold" else math.inf)
             if onset is not None:
                 ts.pause_lag.append((label, onset - start))
-    ts.speech_commits = sum(1 for flag in in_span if not flag)
+    eot = eot_start(turn)
+    ts.speech_commits = sum(
+        1
+        for c, flag in zip(commit_times, in_span, strict=True)
+        # past the end of turn, the replay only runs on to catch late words
+        if not flag and (eot is None or c < eot - EPS)
+    )
     return ts
 
 
@@ -663,6 +739,8 @@ class Summary:
     """Share of end-of-turn commits that ended on a preflight."""
     after_cut: float
     diverged: float
+    lost_tail: float = 0.0
+    """Share of end-of-turn spans whose final lacked a word of the turn."""
 
     def row(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -703,6 +781,7 @@ def summarize(scores: list[TurnScore]) -> Summary:
         adopted=len(leads) / max(len(eots), 1),
         after_cut=sum(1 for s in scores if s.after_cut) / n,
         diverged=sum(1 for s in scores if s.diverged) / n,
+        lost_tail=sum(1 for s in eots if s.lost_tail) / max(len(eots), 1),
     )
 
 
@@ -713,11 +792,19 @@ def run(
     *,
     flush_rtt: float = DEFAULT_FLUSH_RTT,
     lead: float = DEFAULT_LEAD,
+    anticipation: AnticipationWeights | None = None,
 ) -> list[TurnScore]:
     return [
         score_turn(
             t,
-            simulate(t, profile, factory(t, profile), lead=lead, stop_after=eot_start(t)),
+            simulate(
+                t,
+                profile,
+                factory(t, profile),
+                lead=lead,
+                stop_after=eot_start(t),
+                anticipator=Anticipator(anticipation) if anticipation is not None else None,
+            ),
             profile,
             flush_rtt,
         )
@@ -745,7 +832,25 @@ _WORKER: dict[str, Any] = {}
 
 def _evaluate_in_worker(profile: TurnProfile) -> Summary:
     return summarize(
-        run(_WORKER["turns"], profile, _WORKER["factory"], flush_rtt=_WORKER["flush_rtt"])
+        run(
+            _WORKER["turns"],
+            profile,
+            _WORKER["factory"],
+            flush_rtt=_WORKER["flush_rtt"],
+            anticipation=_WORKER.get("anticipation"),
+        )
+    )
+
+
+def _evaluate_anticipation_in_worker(anticipation: AnticipationWeights) -> Summary:
+    return summarize(
+        run(
+            _WORKER["turns"],
+            _WORKER["profile"],
+            _WORKER["factory"],
+            flush_rtt=_WORKER["flush_rtt"],
+            anticipation=anticipation,
+        )
     )
 
 
@@ -896,6 +1001,7 @@ def _fmt(s: Summary) -> str:
             else ""
         )
         + (f" | diverged {s.diverged * 100:.1f}%" if s.diverged else "")
+        + f" | lost tail {s.lost_tail * 100:.1f}%"
     )
 
 
@@ -910,6 +1016,102 @@ def _base_profile(args: argparse.Namespace, eagerness: str = "balanced") -> Turn
     overrides = parse_overrides(args.set) if getattr(args, "set", None) else None
     profile: TurnProfile = turn_profile(args.scorer, eagerness, overrides)
     return profile
+
+
+def _anticipation(args: argparse.Namespace) -> AnticipationWeights | None:
+    """The anticipation weights of `--anticipate`, with `--anticipate-set` applied."""
+    if not args.anticipate:
+        return None
+    weights = load_anticipation_weights(
+        "anticipate" if args.anticipate == "default" else Path(args.anticipate)
+    )
+    if args.anticipate_set:
+        knobs = dataclasses.replace(weights.knobs, **parse_overrides(args.anticipate_set))
+        weights = dataclasses.replace(weights, knobs=knobs)
+    return weights
+
+
+def _with_energy(turns: list[Turn], args: argparse.Namespace) -> list[Turn]:
+    if args.anticipate:
+        energy = energy_steps(sorted({t.language for t in turns}))
+        for t in turns:
+            t.energy = energy.get(t.id)
+    return turns
+
+
+def _split(turns: list[Turn], part: str | None) -> list[Turn]:
+    """`dev` / `test`: a fixed half of the conversations each (by a hash of the id)."""
+    if part is None:
+        return turns
+    import zlib
+
+    def conv(t: Turn) -> str:
+        return t.id.rsplit("__user_turn", 1)[0]
+
+    want = 0 if part == "dev" else 1
+    return [t for t in turns if zlib.crc32(conv(t).encode()) % 2 == want]
+
+
+ANTICIPATION_GRID: dict[str, list[Any]] = {
+    # 0: always armed, so the flush is a plain 'silent for flush_min_silence' rule
+    "flush_threshold": [0.0, 0.1, 0.15, 0.2, 0.3],
+    "commit_threshold": [0.0, 0.3, 0.6, 0.75],
+    "flush_min_silence": [0.16, 0.24],
+    "settle": [0.32],
+}
+
+
+def cmd_tune_anticipate(args: argparse.Namespace) -> None:
+    """Every combination of `ANTICIPATION_GRID` on the preset given (`--preset`), on
+    `--part` of the turns; prints each operating point, fastest first."""
+    weights = _anticipation(args)
+    if weights is None:
+        raise SystemExit("tune-anticipate needs --anticipate")
+    langs = args.lang or ["en"]
+    turns = _split(_with_energy(_turns(args.tag, langs, args.scorer), args), args.part)
+    profile = _base_profile(args, args.preset)
+    factory = _factory(args.scorer)
+    factory.warm(turns, profile.warmup_steps)
+    base = summarize(run(turns, profile, factory, flush_rtt=args.flush_rtt))
+    print(f"{len(turns)} turns ({args.tag}, {', '.join(langs)}, part {args.part})")
+    print(f"{args.preset:>40}: {_fmt(base)}")
+    cands = []
+    for values in itertools.product(*ANTICIPATION_GRID.values()):
+        knobs = dict(zip(ANTICIPATION_GRID, values, strict=True))
+        try:
+            k = dataclasses.replace(weights.knobs, **knobs)
+        except ValueError:
+            continue
+        cands.append(dataclasses.replace(weights, knobs=k))
+    _WORKER.update(turns=turns, factory=factory, flush_rtt=args.flush_rtt, profile=profile)
+    with multiprocessing.get_context("fork").Pool(8) as pool:
+        summaries = pool.map(_evaluate_anticipation_in_worker, cands)
+    rows = []
+    for w, s in sorted(zip(cands, summaries, strict=True), key=lambda x: x[1].delivery_p50):
+        knobs = dataclasses.asdict(w.knobs)
+        label = " ".join(f"{k}={knobs[k]}" for k in ANTICIPATION_GRID)
+        print(f"{label:>40}: {_fmt(s)}")
+        rows.append({"knobs": knobs, "summary": s.row()})
+    path = _dump(f"tune_anticipate_{args.tag}_{args.part}.json", {"base": base.row(), "rows": rows})
+    print(f"wrote {path}")
+
+
+def cmd_compare_anticipate(args: argparse.Namespace) -> None:
+    """The preset with and without the anticipator, on the same turns."""
+    weights = _anticipation(args)
+    if weights is None:
+        raise SystemExit("compare-anticipate needs --anticipate")
+    langs = args.lang or ["en"]
+    turns = _split(_with_energy(_turns(args.tag, langs, args.scorer), args), args.part)
+    factory = _factory(args.scorer)
+    profile = _base_profile(args, args.preset)
+    out: dict[str, Any] = {}
+    for name, ant in ((args.preset, None), ("anticipate", weights)):
+        s = summarize(run(turns, profile, factory, flush_rtt=args.flush_rtt, anticipation=ant))
+        out[name] = s.row()
+        print(f"{name:12} {len(turns)} turns: {_fmt(s)}")
+    out["knobs"] = dataclasses.asdict(weights.knobs)
+    _dump(f"compare_anticipate_{args.tag}_{args.part}.json", out)
 
 
 def cmd_lag(args: argparse.Namespace) -> None:
@@ -1132,6 +1334,7 @@ def cmd_check(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    global FLUSH_WORD_MARGIN
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument(
         "--scorer",
@@ -1142,7 +1345,25 @@ def main() -> None:
     ap.add_argument("--tag", default="passive", help="recording under data/raw; `tune` pools a,b,c")
     ap.add_argument("--lang", nargs="+", choices=LANGUAGES)
     ap.add_argument("--flush-rtt", type=float, default=DEFAULT_FLUSH_RTT)
+    ap.add_argument(
+        "--flush-word-margin",
+        type=float,
+        default=FLUSH_WORD_MARGIN,
+        help="a flush returns a word only when it ended this long before the flush point",
+    )
     ap.add_argument("--set", action="append", default=[], metavar="KNOB=VALUE", help="repeatable")
+    ap.add_argument(
+        "--anticipate",
+        metavar="WEIGHTS",
+        help="run the anticipator: `default` (the bundled anticipate.json) or a path",
+    )
+    ap.add_argument(
+        "--anticipate-set",
+        action="append",
+        default=[],
+        metavar="KNOB=VALUE",
+        help="anticipation knob override, repeatable",
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
     lag = sub.add_parser("lag")
     lag.add_argument("--preset", default="balanced")
@@ -1176,7 +1397,12 @@ def main() -> None:
     nz.add_argument("--preflight", choices=("on", "off"))
     nz.add_argument("--tuned", help="profiles from a `tune` output instead of the presets")
     sub.add_parser("check")
+    for name in ("tune-anticipate", "compare-anticipate"):
+        sp = sub.add_parser(name)
+        sp.add_argument("--preset", default="responsive", choices=EAGERNESS)
+        sp.add_argument("--part", choices=("dev", "test"))
     args = ap.parse_args()
+    FLUSH_WORD_MARGIN = args.flush_word_margin
     {
         "lag": cmd_lag,
         "tune": cmd_tune,
@@ -1184,6 +1410,8 @@ def main() -> None:
         "replay": cmd_replay,
         "noise": cmd_noise,
         "check": cmd_check,
+        "tune-anticipate": cmd_tune_anticipate,
+        "compare-anticipate": cmd_compare_anticipate,
     }[args.cmd](args)
 
 

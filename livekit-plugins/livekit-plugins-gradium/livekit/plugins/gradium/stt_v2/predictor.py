@@ -62,6 +62,22 @@ drops its late result, and decides on the score it has. A replay that delivers e
 result before the next step therefore decides exactly as training scored, and a slow
 inference delays a decision by two steps at most.
 
+Anticipation (the `anticipate` preset). With an `Anticipator`, a second score, the
+probability that the turn ends within a few hundred milliseconds, is computed at every
+step from the scorer's features and the level of the audio sent (`on_energy`). It
+arms the predictor for `arm_window`; an armed predictor flushes (enters EAGER) on the
+first step whose audio has been silent for `flush_min_silence`, from SPEAKING or PAUSED,
+or from IDLE after at least `_MIN_SOUND_STEPS` steps of sound (the turn's words are
+still held by the model delay), at most `max_flushes_per_turn` times per turn. Gradium's own score rises only 0.3 s into
+a silence, so in such an anticipated EAGER:
+    EAGER -> SPEAKING      `resume_steps` steps in a row ending on sound, or a word that
+                           starts after the pause began (the score is not read).
+    EAGER -> COMMITTED     the audio has been silent for `settle` and the anticipation
+                           score is at or above its `commit_threshold`; or the rules of
+                           any EAGER (`confirm_timeout`, `commit_threshold`,
+                           `max_silence`).
+The pause starts where the silence started. Without an anticipator, nothing changes.
+
 Late words. Words arrive about 1.2 s after they start, so the words spoken just before
 a pause arrive while PAUSED or EAGER. A word is a resume only when it starts at or after
 the pause began; earlier words are the delayed tail of the speech before the pause.
@@ -73,6 +89,7 @@ import enum
 from dataclasses import dataclass
 from typing import TypeAlias
 
+from .anticipation import Anticipator, EnergyStep
 from .profiles import TurnProfile
 from .scorer import ACOUSTIC_TIME_TOLERANCE, Scorer
 from .signals import STEP_DURATION, Step, Word
@@ -86,6 +103,11 @@ from .signals import STEP_DURATION, Step, Word
 TIME_EPSILON = 1e-6
 # Steps a decision waits for an overdue acoustic score.
 ACOUSTIC_WAIT_STEPS = 2
+# Anticipation from IDLE: steps of sound needed since the audio was silent for
+# `_LONG_SILENCE` seconds, so a click does not open a turn. Longer than any
+# `flush_min_silence` (`AnticipationKnobs` checks it), or no flush could follow.
+_MIN_SOUND_STEPS = 3
+_LONG_SILENCE = 0.6
 
 
 class TurnState(enum.Enum):
@@ -119,9 +141,14 @@ class Resumed:
 
 @dataclass(frozen=True, slots=True)
 class Eager:
-    """PAUSED -> EAGER: the turn has probably ended. The plugin sends a flush."""
+    """PAUSED -> EAGER: the turn has probably ended. The plugin sends a flush.
+
+    On anticipation, also SPEAKING -> EAGER, and IDLE -> EAGER: the turn opens and ends
+    in one decision (`opened` is when its sound started), before any of its words
+    arrived; a short turn ("yes") is over before its first word comes back."""
 
     time: float
+    opened: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,10 +165,24 @@ Decision: TypeAlias = TurnStarted | Paused | Resumed | Eager | EndOfTurn
 class EndOfTurnPredictor:
     """End-of-turn decisions for one Gradium stream. See the module docstring."""
 
-    def __init__(self, profile: TurnProfile, scorer: Scorer) -> None:
+    def __init__(
+        self, profile: TurnProfile, scorer: Scorer, anticipator: Anticipator | None = None
+    ) -> None:
         self._profile = profile
         self._scorer = scorer
+        self._anticipator = anticipator
         self._state = TurnState.IDLE
+        self._last_anticipation: float | None = None
+        # anticipation: armed until this audio time; flushes sent in the turn; whether
+        # the current EAGER was entered on anticipation; steps in a row ending on sound
+        self._armed_until = -1.0
+        self._anticipated_flushes = 0
+        self._anticipated = False
+        self._loud_steps = 0
+        # steps with sound since the audio was last silent for `_LONG_SILENCE`, and when
+        # that sound started
+        self._sound_steps = 0
+        self._sound_start = 0.0
 
         # connection scope
         self._audio_time = 0.0
@@ -175,6 +216,27 @@ class EndOfTurnPredictor:
         return self._audio_time
 
     @property
+    def anticipator(self) -> Anticipator | None:
+        return self._anticipator
+
+    @property
+    def last_anticipation(self) -> float | None:
+        """Anticipation score of the last scored step; None without an anticipator."""
+        return self._last_anticipation
+
+    @property
+    def anticipated(self) -> bool:
+        """The current EAGER was entered on anticipation."""
+        return self._state is TurnState.EAGER and self._anticipated
+
+    def silence(self) -> float:
+        """Seconds the audio has been silent up to the last step, by its level; 0
+        without an anticipator."""
+        a = self._anticipator
+        energy = a.last_energy if a is not None else None
+        return energy.silent_run if energy is not None else 0.0
+
+    @property
     def pause_start(self) -> float:
         """Audio time at which the current (or last) pause began."""
         return self._pause_start
@@ -202,7 +264,20 @@ class EndOfTurnPredictor:
         scorer.reset()
         self._scorer = scorer
 
+    def set_anticipator(self, anticipator: Anticipator | None) -> None:
+        """Replace the anticipator (None stops anticipating)."""
+        if anticipator is not None:
+            anticipator.reset()
+        self._anticipator = anticipator
+        self._last_anticipation = None
+        self._anticipated = False
+
     # inputs
+
+    def on_energy(self, energy: EnergyStep) -> None:
+        """Level features of the audio sent up to `energy.time`, before that step."""
+        if self._anticipator is not None:
+            self._anticipator.on_energy(energy)
 
     def on_step(self, step: Step) -> Decision | None:
         self._audio_time = t = step.audio_time
@@ -214,12 +289,23 @@ class EndOfTurnPredictor:
         self._last_score = score = self._scorer.on_step(step)
         waiting = self._acoustic_overdue(t)
         state = self._state
+        anticipating = False
+        if self._anticipator is not None:
+            anticipating = self._anticipate(step)
 
         if state is TurnState.IDLE:
+            if anticipating and self._sound_steps >= _MIN_SOUND_STEPS:
+                # IDLE -> EAGER: a whole turn, heard by its level, before its first word
+                eager = self._anticipated_eager(t)
+                return Eager(eager.time, opened=self._sound_start)
             if p.start_threshold is not None and score <= p.start_threshold:
                 # IDLE -> SPEAKING: onset score, before any word
                 return self._open_turn(t - STEP_DURATION)
             return None
+
+        if anticipating and state in (TurnState.SPEAKING, TurnState.PAUSED):
+            # SPEAKING/PAUSED -> EAGER: anticipated, and the audio just went silent
+            return self._anticipated_eager(t)
 
         if state is TurnState.SPEAKING:
             if score >= p.pause_threshold:
@@ -232,6 +318,9 @@ class EndOfTurnPredictor:
 
         if state is TurnState.COMMITTED:
             return None
+
+        if state is TurnState.EAGER and self._anticipated:
+            return self._on_anticipated_step(t, score)
 
         # PAUSED or EAGER
         if score < p.resume_threshold:
@@ -272,6 +361,8 @@ class EndOfTurnPredictor:
 
     def on_word(self, word: Word) -> Decision | None:
         self._scorer.on_word(word, self._audio_time)
+        if self._anticipator is not None:
+            self._anticipator.on_word(word, self._audio_time)
         if not word.text.strip():
             return None
         state = self._state
@@ -285,6 +376,8 @@ class EndOfTurnPredictor:
 
     def on_flush_sent(self) -> None:
         self._scorer.on_flush()
+        if self._anticipator is not None:
+            self._anticipator.on_flush()
 
     def on_acoustic_request(self, audio_time: float) -> None:
         """An acoustic score of the audio up to `audio_time` is being computed."""
@@ -307,9 +400,14 @@ class EndOfTurnPredictor:
                 predictor goes straight to SPEAKING.
         """
         self._scorer.on_turn_end()
+        if self._anticipator is not None:
+            self._anticipator.on_turn_end()
         self._state = TurnState.SPEAKING if next_turn_started else TurnState.IDLE
         self._eager_count = 0
         self._confirm_count = 0
+        self._anticipated_flushes = 0
+        self._anticipated = False
+        self._armed_until = -1.0
 
     def reset(self, *, keep_turn: bool = False) -> None:
         """The connection is over; the next one restarts the audio clock at zero.
@@ -334,6 +432,15 @@ class EndOfTurnPredictor:
         self._last_score = None
         self._acoustic_pending.clear()
         self._scorer.reset()
+        if self._anticipator is not None:
+            self._anticipator.reset()
+        self._last_anticipation = None
+        self._anticipated = False
+        self._armed_until = -1.0
+        self._loud_steps = 0
+        self._sound_steps = 0
+        if not keep_turn:
+            self._anticipated_flushes = 0
 
     # transitions
 
@@ -344,7 +451,66 @@ class EndOfTurnPredictor:
     def _resume(self) -> Resumed:
         self._state = TurnState.SPEAKING
         self._confirm_count = 0
+        self._anticipated = False
         return Resumed(self._audio_time)
+
+    def _anticipate(self, step: Step) -> bool:
+        """Score the step for anticipation; True when it should flush now."""
+        a = self._anticipator
+        assert a is not None
+        knobs = a.knobs
+        self._last_anticipation = value = a.on_step(step)
+        t = step.audio_time
+        silence = self.silence()
+        self._loud_steps = self._loud_steps + 1 if silence <= 0.0 else 0
+        if silence + TIME_EPSILON >= _LONG_SILENCE:
+            self._sound_steps = 0
+        elif silence <= 0.0:
+            if self._sound_steps == 0:
+                self._sound_start = round(t - STEP_DURATION, 6)
+            self._sound_steps += 1
+        if value >= knobs.flush_threshold:
+            self._armed_until = t + knobs.arm_window
+        return (
+            t <= self._armed_until + TIME_EPSILON
+            and silence + TIME_EPSILON >= knobs.flush_min_silence
+            and self._anticipated_flushes < knobs.max_flushes_per_turn
+        )
+
+    def _anticipated_eager(self, t: float) -> Eager:
+        self._state = TurnState.EAGER
+        # the pause began where the silence began, not where it was noticed
+        self._pause_start = round(t - self.silence(), 6)
+        self._eager_start = t
+        self._eager_count += 1
+        self._anticipated_flushes += 1
+        self._anticipated = True
+        self._armed_until = -1.0
+        self._confirm_count = 0
+        return Eager(t)
+
+    def _on_anticipated_step(self, t: float, score: float) -> Decision | None:
+        a = self._anticipator
+        p = self._profile
+        if a is None:  # the anticipator was removed mid-pause: decide as any EAGER
+            self._anticipated = False
+            return None
+        knobs = a.knobs
+        if self._loud_steps >= knobs.resume_steps:
+            # EAGER -> SPEAKING: the audio has sound again
+            return self._resume()
+        silence = self.silence()
+        value = self._last_anticipation if self._last_anticipation is not None else 0.0
+        if silence + TIME_EPSILON >= knobs.settle and value >= knobs.commit_threshold:
+            # EAGER -> COMMITTED: silent long enough for the last word, and anticipated
+            return self._commit()
+        if t - self._pause_start + TIME_EPSILON >= p.max_silence:
+            return self._commit()
+        if t - self._eager_start + TIME_EPSILON >= p.confirm_timeout:
+            return self._commit()
+        if self._confirmed(score, True):
+            return self._commit()
+        return None
 
     def _commit(self) -> EndOfTurn:
         self._state = TurnState.COMMITTED
