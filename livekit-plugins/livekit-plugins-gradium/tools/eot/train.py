@@ -950,7 +950,7 @@ def cmd_export(args: argparse.Namespace) -> None:
     estimate). `default.json` carries the format 1 presets of `all-languages.json`, whose
     format 1 trees it now shares, and both carry the same acoustic presets."""
     default = write_weights(
-        "gradium-eot-all-v2",
+        "gradium-eot-all-v3",
         "Learned end-of-turn score trained on all 14 languages of eot-bench validation, "
         "English included, with the acoustic model: its English benchmark numbers are "
         "in-sample.",
@@ -962,7 +962,7 @@ def cmd_export(args: argparse.Namespace) -> None:
     )
     save(default["spec"], WEIGHTS_DIR / "default.json")
     full = write_weights(
-        "gradium-eot-all-v1",
+        "gradium-eot-all-v1.1",
         "Learned end-of-turn score trained on all 14 languages of eot-bench validation, "
         "English included: its English benchmark numbers are not held out.",
         list(LANGUAGES),

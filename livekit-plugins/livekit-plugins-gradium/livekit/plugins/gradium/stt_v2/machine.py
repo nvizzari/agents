@@ -48,8 +48,8 @@ Choices for the edge cases:
     it has run the model delay out, but it sends a word only after processing some audio
     past that word's end, flush or not: 0.16 to 0.32 s past it for a plain word, 0.4 to
     0.6 s for a short number, about 1 s for a date or a phone number it formats. When the
-    flush closely follows the speech end, the last word arrives 1 to 3 steps after the
-    reply (live, responsive preset: 14 of 40 turns). So a reply to a pause flush (eager
+    flush closely follows the speech end, the last word arrives 1 to 4 steps after the
+    reply (live, `responsive` preset: 18 of 48 turns). So a reply to a pause flush (eager
     or commit) counts as complete only on the `FLUSH_SETTLE_STEPS`-th step after it;
     the preflight and the final both wait for that. A preflight without the last word
     would start a generation the word then cancels. A manual flush is answered at its
@@ -135,11 +135,13 @@ __all__ = [
 # this only fires when the server never answers.
 FLUSH_REPLY_TIMEOUT = 1.5
 # Steps after the reply to a pause flush before its words are all in (module docstring,
-# "Flush replies"). Live, 40 sentences at real-time pacing, responsive preset: the turn's
-# last word came k steps after `flushed` with k = 0 in 26 turns, 1 in 8, 2 in 2, 3 in 1,
-# and 5, 9, 10 for formatted numbers and dates. Counting on the 4th step covers k <= 3
-# and waits 95 ms median (118 ms p90): steps catch up at ~30 ms each after a reply.
-FLUSH_SETTLE_STEPS = 4
+# "Flush replies"). The earlier the flush after the speech end, the later the last word
+# comes after `flushed`. Live, 48 sentences at real-time pacing, with the flush at an
+# eager score of 0.75 (the `responsive` preset): k = 0 in 28 turns, 1 in 3, 2 in 7, 3 in
+# 3, 4 in 4, and 5, 7 for two flushes sent before the speech end, 10 for a date. With the
+# flush at 0.85, k <= 3 for plain words. Counting on the 5th step covers k <= 4; steps
+# catch up 28 ms apart after a reply, so each step of wait costs about 30 ms.
+FLUSH_SETTLE_STEPS = 5
 # Flushes awaiting a reply. Only a server that never answers fills this; the oldest is
 # then forgotten.
 _MAX_PENDING_FLUSHES = 16

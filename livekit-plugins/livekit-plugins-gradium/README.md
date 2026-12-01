@@ -137,7 +137,7 @@ flushes really sent). On those 840 turns (tuned and measured on the same turns):
 
 | Preset | Without the acoustic model: decision / `END_OF_SPEECH` mean | With it | Cut-offs incl. speech |
 |---|---|---|---|
-| `responsive` | 718 / 926 ms | 621 / 842 ms | 9.7% / 9.3% |
+| `responsive` | 787 / 996 ms | 681 / 918 ms | 10.0% / 10.0% |
 | `balanced` | 1,434 / 1,510 ms | 1,144 / 1,257 ms | 4.8% / 5.0% |
 | `prudent` | 2,025 / 2,155 ms | 2,052 / 2,219 ms | 1.9% / 1.9% |
 
@@ -150,9 +150,10 @@ How to read it:
 - Latencies are counted from the start of the annotated end-of-turn silence. *Decision*
   is when the state machine commits; *`END_OF_SPEECH`* is when the event reaches the
   session, after the flush reply (about 310 ms) unless an eager flush already returned.
-  These were measured before the machine waited 4 steps after a reply for the turn's
-  last word ("How it decides"); a preset that commits before its eager flush's reply is
-  complete ends about 100 ms later than shown.
+  `END_OF_SPEECH` includes the 5 steps the machine waits after a reply for the turn's
+  last word ("How it decides") for `responsive` only: the `balanced` and `prudent`
+  rows were measured before that wait, which delays them when they commit before their
+  eager flush's reply is complete (about 130 ms at most).
 - The budgets count turns ended while the user is still talking, which eot-bench cannot
   see: the learned score was trained on silences only and sometimes fires on speech, and
   short replies ("yes", "thank you") are hit hardest. A turn whose score never reaches
@@ -174,21 +175,38 @@ table (14 languages; the preflight knobs were tuned on these turns):
 
 | Preset | Scorer | Cut-offs incl. speech | Decision | `END_OF_SPEECH` | LLM head start, p50 | Wasted generations |
 |---|---|---|---|---|---|---|
-| `responsive` | without the acoustic model | 9.7% vs 11.0% | +117 ms | +5 ms | 0 ms | 0.01 per turn |
-| `responsive` | with it | 9.3% vs 10.7% | +87 ms | -12 ms | 0 ms | 0.02 per turn |
 | `balanced` | without | 4.8% vs 5.1% | +125 ms | -119 ms | 240 ms | 0.07 per turn |
 | `balanced` | with | 5.0% vs 5.1% | +86 ms | -121 ms | 160 ms | 0.08 per turn |
 | `prudent` | without | 1.9% vs 2.0% | -196 ms | -386 ms | 640 ms | 0.05 per turn |
 | `prudent` | with | 1.9% vs 1.8% | -82 ms | -235 ms | 720 ms | 0.11 per turn |
 
-`responsive` and `balanced` commit about 100 ms later with preflight, because the scores
+`balanced` commits about 100 ms later with preflight, because the scores
 read after a flush separate pauses from turn ends less well. For `balanced` and
 `prudent` the final transcript arrives sooner anyway, because the commit reuses the
-eager flush instead of waiting about 320 ms for its own reply. `responsive` commits
-within 160 ms of its eager flush, before that reply is back, so it gains nothing. The
-cost is LLM work: one wasted generation every 9 to 100 turns. The framework allows 3 preemptive
-generations per turn (`PreemptiveGenerationOptions.max_retries`); no turn in these runs
-needed more. To turn preflight off: `overrides={"preflight": False}`.
+eager flush instead of waiting about 320 ms for its own reply. The cost is LLM work: one
+wasted generation every 9 to 100 turns. The framework allows 3 preemptive generations
+per turn (`PreemptiveGenerationOptions.max_retries`); no turn in these runs needed more.
+To turn preflight off: `overrides={"preflight": False}`.
+
+`responsive` flushes earlier than it commits (eager score 0.75, commit 0.92) so that the
+reply and the steps after it are back by the time the score confirms the end: its final
+comes at the later of the two instead of the commit plus a round trip. It was tuned for
+the time to `END_OF_SPEECH` (`simulate.py tune --objective delivery`). On the 840
+turns, against the previous `responsive` (eager 0.85, commit 0.86, 0.16 s
+`confirm_timeout`), with the acoustic model: `END_OF_SPEECH` 918 / 760 / 1,490 ms
+(mean / p50 / p90) instead of 1,003 / 840 / 1,580 ms, cut-offs incl. speech 10.0%
+instead of 9.1%; without it 996 / 880 / 1,528 ms instead of 1,087 / 920 / 1,580 ms. It
+sends 1.47 flushes per turn instead of 1.13 (0.38 per turn are followed by the user
+resuming, against 0.06), and 0.28 preflights per turn, 0.007 of them wasted. A resumed
+flush does not slow the turn's end: those turns ended at the same median as with the
+previous preset. The words do change slightly: each flush feeds the model silence, and
+in about 12% of turns with more than one flush the transcript differs from that of an
+unflushed stream (a word segmented or formatted differently, such as a phone number,
+rarely a word swapped). One failure of the earlier flush was seen live: when the score
+reaches 0.75 inside the last word (4 of 96 turns, all on one sentence), the flush cuts
+that word, the server sends it 7 to 14 steps after the reply, and it opens a second
+turn. At real-time pacing on 48 sentences (96 turns each, same audio), the final came
+844 / 1,149 ms (p50 / p90) after the last speech sample instead of 943 / 1,371 ms.
 
 ### Background noise
 
@@ -357,11 +375,11 @@ Silence is counted from the entry to `PAUSED`, not from the true end of speech. 
 arrive about 1.2 s after they are spoken, so the words before a pause usually arrive during
 it; a word only counts as a resume when it starts after the pause began.
 
-A flush reply is complete on the 4th step after the server's `flushed`, not on `flushed`
+A flush reply is complete on the 5th step after the server's `flushed`, not on `flushed`
 itself: the server sends a word only once it has processed 0.16 to 0.32 s of audio past
 the word's end (more for numbers and dates it formats), so the last word of a turn often
-comes 1 to 3 steps after `flushed`. Those steps arrive about 30 ms apart, so the wait
-adds about 100 ms when the commit comes before it. A manual flush is answered at
+comes 1 to 4 steps after `flushed`. Those steps arrive about 30 ms apart, so the wait
+adds about 130 ms when the commit comes before it. A manual flush is answered at
 `flushed`.
 
 ### Knobs

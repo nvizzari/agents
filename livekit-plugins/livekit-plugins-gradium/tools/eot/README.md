@@ -171,12 +171,12 @@ these holds:
    ```
 
    This writes:
-   - `stt_v2/weights/default.json` (`gradium-eot-all-v2`): trained on all 14 languages,
+   - `stt_v2/weights/default.json` (`gradium-eot-all-v3`): trained on all 14 languages,
      English included, with the acoustic model. The plugin loads it under the name
      `default`. Every benchmark number it gives is in-sample; `train.py report` prints
      the honest estimate for English: out-of-fold by turn (5 folds, the other languages
      always in training). Evaluate it on a separate evalset.
-   - `stt_v2/weights/all-languages.json` (`gradium-eot-all-v1`): the same training, the
+   - `stt_v2/weights/all-languages.json` (`gradium-eot-all-v1.1`): the same training, the
      format 1 trees it shipped with, the same acoustic part.
    - `tests/gradium_scorer_steps.json`: the parity fixture (step 7).
 
@@ -376,7 +376,9 @@ eot livekit-plugins/livekit-plugins-gradium/tools/eot/simulate.py --scorer acous
 eot livekit-plugins/livekit-plugins-gradium/tools/eot/simulate.py --scorer fallback tune --joint
 # then, preflight on: one `collect.py --mode machine --subset 60` recording per eager
 # threshold candidate and eagerness, `tune --from-recording` on each, keep the fastest
-# within budget (that is how the bundled presets were set)
+# within budget (that is how the bundled presets were set; `responsive` with
+# `--objective delivery`, which counts the flush round trip and the steps the machine
+# waits after the reply, so a flush earlier than the commit pays off)
 # report the presets of the bundled weights on English and the other languages
 eot livekit-plugins/livekit-plugins-gradium/tools/eot/simulate.py --scorer learned report --cohorts
 # PAUSED entry against the annotated silence onset

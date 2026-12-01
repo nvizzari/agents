@@ -744,7 +744,9 @@ _WORKER: dict[str, Any] = {}
 
 
 def _evaluate_in_worker(profile: TurnProfile) -> Summary:
-    return summarize(run(_WORKER["turns"], profile, _WORKER["factory"]))
+    return summarize(
+        run(_WORKER["turns"], profile, _WORKER["factory"], flush_rtt=_WORKER["flush_rtt"])
+    )
 
 
 def calibrate(
@@ -757,9 +759,15 @@ def calibrate(
     rounds: int = 3,
     workers: int = 8,
     joint: dict[str, Sequence[Any]] | None = None,
+    objective: str = "decision",
+    flush_rtt: float = DEFAULT_FLUSH_RTT,
     log: Callable[[str], None] = print,
 ) -> tuple[TurnProfile, Summary]:
-    """Coordinate descent: lowest mean decision latency with `cut_incl` <= `budget`.
+    """Coordinate descent: lowest mean `objective` latency with `cut_incl` <= `budget`.
+
+    `decision` is the commit step; `delivery` adds the flush round trip and the steps
+    the machine waits after the reply, which is what the caller waits for. Moving the
+    flush earlier only pays off in `delivery`.
 
     Each round sweeps one knob at a time over its grid, keeping the others fixed, and
     keeps the best feasible value. The whole machine runs for each candidate, so every
@@ -769,7 +777,7 @@ def calibrate(
     optimum (one knob at a time cannot trade a later timeout for a lower threshold).
     """
     factory.warm(turns, base.warmup_steps)
-    _WORKER.update(turns=turns, factory=factory)
+    _WORKER.update(turns=turns, factory=factory, flush_rtt=flush_rtt)
     seen: dict[tuple[Any, ...], Summary] = {}
 
     def key(p: TurnProfile) -> tuple[Any, ...]:
@@ -783,6 +791,8 @@ def calibrate(
             return fa
         if not fa:
             return a.cut_incl < b.cut_incl
+        if objective == "delivery":
+            return a.delivery_mean < b.delivery_mean
         return a.decision_mean < b.decision_mean
 
     with multiprocessing.get_context("fork").Pool(workers) as pool:
@@ -806,7 +816,8 @@ def calibrate(
                     best, best_s = cand, s
             log(
                 f"  joint {[getattr(best, k) for k in joint]}: cut {best_s.cut_incl:.2%}, "
-                f"decision {best_s.decision_mean * 1000:.0f} ms ({len(seen)} profiles run)"
+                f"decision {best_s.decision_mean * 1000:.0f} ms, delivery "
+                f"{best_s.delivery_mean * 1000:.0f} ms ({len(seen)} profiles run)"
             )
         for r in range(rounds):
             changed = False
@@ -817,7 +828,8 @@ def calibrate(
                         best, best_s, changed = cand, s, True
                 log(
                     f"  round {r} {knob}={getattr(best, knob)}: cut {best_s.cut_incl:.2%}, "
-                    f"decision {best_s.decision_mean * 1000:.0f} ms ({len(seen)} profiles run)"
+                    f"decision {best_s.decision_mean * 1000:.0f} ms, delivery "
+                    f"{best_s.delivery_mean * 1000:.0f} ms ({len(seen)} profiles run)"
                 )
             if not changed:
                 break
@@ -967,7 +979,16 @@ def cmd_tune(args: argparse.Namespace) -> None:
         eagerness = args.eagerness[0] if args.eagerness else "balanced"
         print(f"{eagerness}: from {base}")
         budget = args.budget if args.budget is not None else BUDGETS[eagerness]
-        best, s = calibrate(turns, base, budget, POST_FLUSH_GRID, factory, rounds=args.rounds)
+        best, s = calibrate(
+            turns,
+            base,
+            budget,
+            POST_FLUSH_GRID,
+            factory,
+            rounds=args.rounds,
+            objective=args.objective,
+            flush_rtt=args.flush_rtt,
+        )
         print(f"  -> {_fmt(s)}")
         out[eagerness] = {"profile": dataclasses.asdict(best), "tuning": s.row()}
         path = _dump(f"tune_{args.tag}.json", out)
@@ -990,6 +1011,8 @@ def cmd_tune(args: argparse.Namespace) -> None:
             factory,
             rounds=args.rounds,
             joint=JOINT_GRID if args.joint else None,
+            objective=args.objective,
+            flush_rtt=args.flush_rtt,
         )
         print(f"  -> {_fmt(s)}")
         out[eagerness] = {"profile": dataclasses.asdict(best), "tuning": s.row()}
@@ -1129,6 +1152,12 @@ def main() -> None:
     tune.add_argument("--freeze", nargs="*", help="knobs to leave at the preset value")
     tune.add_argument("--joint", action="store_true", help="start from a joint grid search")
     tune.add_argument("--budget", type=float, help="with --from-recording: cut_incl target")
+    tune.add_argument(
+        "--objective",
+        choices=("decision", "delivery"),
+        default="decision",
+        help="latency to minimise: the commit step, or the final reaching the caller",
+    )
     tune.add_argument(
         "--from-recording",
         action="store_true",
