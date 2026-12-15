@@ -91,7 +91,8 @@ interruptions with Silero VAD. Install the Gradium and Silero plugins, set
 `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` and `GRADIUM_API_KEY`, then run
 `python examples/voice_agents/gradium_agent.py dev` and join a room.
 
-- `gradium.STT(extra_json_config={"delay_in_frames": 6})` sets the model delay.
+- `gradium.STT()` defaults to a delay of 6 frames. Override it with
+  `gradium.STT(extra_json_config={"delay_in_frames": 12})`.
 - `gradium.TTS(warm_socket_ttl=10)` lets LiveKit's `prewarm()` prepare one single-use
   socket for up to ten seconds. Streaming also prepares the next segment. This may
   consume an extra concurrent connection. The default is off. Call `await tts.aclose()`

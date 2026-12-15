@@ -271,7 +271,8 @@ class STT(stt.STT):
                 such as `{"language": "fr", "delay_in_frames": 16}`. `STTJsonConfig`
                 documents the known keys; any other key is sent as given, for options
                 newer than this plugin. The server validates the keys it knows and ignores
-                the others, so check the spelling. `language` defaults to
+                the others, so check the spelling. `delay_in_frames` defaults to 6.
+                `language` defaults to
                 `target_language` when that is set, as the two name the output language of
                 the translating models, else to "en". Raises
                 `ValueError` if the config is not JSON serializable.
@@ -871,6 +872,7 @@ class SpeechStream(stt.SpeechStream):
             "input_format": "pcm",
         }
         setup_msg["json_config"] = {
+            "delay_in_frames": 6,
             "language": self._opts.language.language,
             **self._opts.json_config,
         }

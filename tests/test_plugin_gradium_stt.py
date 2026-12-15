@@ -306,7 +306,7 @@ async def test_stream_language_overrides_the_extra_json_config_language():
     json_config = await _setup_json_config(
         stream_language="de", extra_json_config={"language": "fr", "temp": 0.2}
     )
-    assert json_config == {"language": "de", "temp": 0.2}
+    assert json_config == {"delay_in_frames": 6, "language": "de", "temp": 0.2}
 
 
 @pytest.mark.parametrize(("stream_language", "expected"), [(None, "fr"), ("de", "de")])
@@ -335,7 +335,7 @@ async def test_target_language_alone_sets_the_output_language(stream_language, e
         await stream.aclose()
 
     setup = session.ws.sent_of("setup")[0]["json_config"]
-    assert setup == {"language": expected, "target_language": expected}
+    assert setup == {"delay_in_frames": 6, "language": expected, "target_language": expected}
     final = next(ev for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT)
     assert final.alternatives[0].language == expected
     # the STT's own options are untouched by a stream's override
@@ -377,7 +377,7 @@ async def test_deprecated_parameter_takes_precedence_over_extra_json_config(
     with caplog.at_level(logging.WARNING, logger="livekit.plugins.gradium"):
         json_config = await _setup_json_config(extra_json_config=extra, **param)
 
-    assert json_config == expected
+    assert json_config == {"delay_in_frames": 6, **expected}
     (name,) = param
     assert _warned(caplog, "deprecated", name)
     assert _warned(caplog, "overrides", name)
@@ -391,16 +391,14 @@ async def test_agreeing_parameter_and_extra_json_config_log_no_conflict(caplog):
             language="fr", temperature=0.3, extra_json_config={"language": "fr", "temp": 0.3}
         )
 
-    assert json_config == {"language": "fr", "temp": 0.3}
+    assert json_config == {"delay_in_frames": 6, "language": "fr", "temp": 0.3}
     assert _warned(caplog, "deprecated", "language")
     assert not _warned(caplog, "overrides", "language")
     assert not _warned(caplog, "overrides", "temperature")
 
 
-async def test_setup_sends_only_the_language_by_default():
-    """Without extra options, the setup leaves every other model option, such as the
-    delay, to the server's defaults rather than to values hardcoded in the plugin."""
-    assert await _setup_json_config() == {"language": "en"}
+async def test_setup_defaults_to_six_frames_of_delay():
+    assert await _setup_json_config() == {"language": "en", "delay_in_frames": 6}
 
 
 async def test_keyword_conflict_warning_does_not_log_the_keywords(caplog):
@@ -534,7 +532,7 @@ async def test_speech_stream_sends_language_in_json_config():
     await stream._connect_ws()
 
     setup_msg = json.loads(sent_messages[0])
-    assert setup_msg["json_config"] == {"language": "pt", "temp": 0.3}
+    assert setup_msg["json_config"] == {"delay_in_frames": 6, "language": "pt", "temp": 0.3}
 
 
 @pytest.mark.parametrize(

@@ -79,7 +79,7 @@ async def entrypoint(ctx: JobContext) -> None:
     voice = gradium.TTS(warm_socket_ttl=10)
     ctx.add_shutdown_callback(voice.aclose)
     session: AgentSession = AgentSession(
-        stt=gradium.STT(extra_json_config={"delay_in_frames": 6}),
+        stt=gradium.STT(),
         vad=silero.VAD.load(),
         llm=inference.LLM("google/gemma-4-31b-it"),
         tts=voice,
