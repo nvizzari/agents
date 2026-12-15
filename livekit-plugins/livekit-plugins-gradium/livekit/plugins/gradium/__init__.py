@@ -19,6 +19,7 @@ from .stt import (
     STTKeywords,
 )
 from .tts import TTS
+from .user_focus import UserFocus
 from .version import __version__
 
 __all__ = [
@@ -29,6 +30,7 @@ __all__ = [
     "SpeechStream",
     "logger",
     "TTS",
+    "UserFocus",
     "__version__",
 ]
 

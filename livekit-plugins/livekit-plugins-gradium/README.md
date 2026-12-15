@@ -83,3 +83,27 @@ The trade-off:
   an extra flush request, and a second preview if the words changed.
 - A sound the model does not transcribe (a breath, an "mm") while the VAD stays above the
   threshold does not keep the turn open.
+
+### Low-latency voice agent
+
+[Gradium agent](../../examples/voice_agents/gradium_agent.py) uses LiveKit Cloud adaptive
+interruptions with Silero VAD. Install the Gradium and Silero plugins, set
+`LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` and `GRADIUM_API_KEY`, then run
+`python examples/voice_agents/gradium_agent.py dev` and join a room.
+
+- `gradium.STT(extra_json_config={"delay_in_frames": 6})` sets the model delay.
+- `gradium.TTS(warm_socket_ttl=10)` lets LiveKit's `prewarm()` prepare one single-use
+  socket for up to ten seconds. Streaming also prepares the next segment. This may
+  consume an extra concurrent connection. The default is off. Call `await tts.aclose()`
+  at shutdown to release unused sockets.
+- Set the caller's participant attribute with
+  `await room.localParticipant.setAttributes({user_focus: "true"})` and use `"false"`
+  to disable it. The caller needs permission to update their attributes. Focus learns
+  the louder voice and gates audio 12 dB below it. Equally loud speakers cannot be
+  separated. To combine with Krisp, leave Krisp in the noise cancellation slot and set
+  `session.input.audio = focus.wrap(session.input.audio)` after startup, with focus
+  attached to the session and a room audio input present.
+- Set `WARM_PROMPT=1` for one additional billable LiveKit Inference request during
+  the greeting. It sends the agent context and tools with a one-token output limit.
+  Cache eligibility and reuse depend on the provider, routing and prefix length.
+  Compare cached input tokens and first-reply latency on representative prompts.
