@@ -6,7 +6,7 @@ filter uses Reecall's acknowledgement list while the agent is speaking.
 """
 
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Literal
 
 from livekit.agents import TurnHandlingOptions, inference
@@ -28,7 +28,8 @@ class Profile:
     Gradium's delay is measured in 80 ms frames. The interruption mode decides
     whether to ask LiveKit to classify overlaps. min_words sets how much text
     the session needs before it pauses playback. lexical enables the Reecall
-    acknowledgement filter.
+    acknowledgement filter. speculative_flush chooses when Gradium prepares an
+    early transcript. Both modes leave final turn detection to LiveKit.
     """
 
     vad: Literal["silero", "energy"] = "silero"
@@ -43,6 +44,7 @@ class Profile:
     min_words: int | None = None
     lexical: bool | None = None
     speech_ms: int | None = None
+    speculative_flush: gradium.SpeculativeFlushMode | None = None
 
     def settings(self) -> dict[str, object]:
         return {key: value for key, value in asdict(self).items() if value is not None}
@@ -109,3 +111,6 @@ PROFILES = {
     "guard": Profile(detector="vad", minimum=800),
     "plain": Profile(detector="vad", interruption="vad"),
 }
+
+PROFILES["padded_gated"] = replace(PROFILES["silero480"], speculative_flush="padded_gated")
+PROFILES["learned"] = replace(PROFILES["silero480"], speculative_flush="learned")

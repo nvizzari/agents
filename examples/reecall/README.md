@@ -49,6 +49,34 @@ including text buffering, so it can exceed provider TTFB. Tool calls use their a
 execution intervals. Multiple attempts may appear. Older results without spans only show
 the known boundaries. Each timeline represents one turn, never a sum of percentiles.
 
+### Choosing when to flush Gradium STT
+
+Choose a profile for a live call or a replay. Both profiles use the same
+Silero VAD, LiveKit Cloud v1 endpointing and adaptive interruptions as
+`silero480`. They differ in when they ask Gradium to finish the transcript.
+
+```bash
+REECALL_TURN_PROFILE=padded_gated ./run console
+REECALL_TURN_PROFILE=learned ./run console
+```
+
+`padded_gated` starts transcription early and waits for LiveKit before releasing
+a draft. It adds time for the caller to resume when Gradium predicts a short
+pause. `learned` uses the classifier bundled with the plugin to choose which
+pauses justify an early flush. It can start a draft before LiveKit confirms
+the turn. Neither profile needs training files or a model path. Use
+`REECALL_TURN_PROFILE=silero480` to run the same settings without speculation.
+Leave `EARLY_FLUSH`, `REECALL_VAD` and `REECALL_VAD_CONFIG` unset with a profile.
+
+### Latency experiments
+
+The [Reecall replay](REECALL_LATENCY.md) measures how much of a reply can be prepared
+before the caller finishes. The [horizon study](horizons/README.md) trains a small
+classifier on Gradium’s inactivity estimates and audio levels. The [LiveKit replay](HORIZON_REPLAY.md)
+tests whether those early predictions lead to faster replies in an agent session.
+The [single-flush experiment](SINGLE_FLUSH.md) measures how much time an agent saves
+by reusing the draft transcript when LiveKit confirms the turn.
+
 ### Comparing turn handling
 
 Try `REECALL_TURN_PROFILE=silero480` for the [recommended settings](EXPERIMENTS.md).

@@ -100,6 +100,7 @@ def create_call(
     session = AgentSession(
         stt=gradium.STT(
             backchannel_filter=predicate,
+            speculative_flush=profile.speculative_flush if profile else None,
             extra_json_config={"language": language, "delay_in_frames": delay},
         ),
         vad=detector,
