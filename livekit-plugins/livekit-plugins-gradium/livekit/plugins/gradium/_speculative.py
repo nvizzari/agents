@@ -16,8 +16,6 @@ from numpy.typing import NDArray
 
 from livekit import rtc
 
-from .log import logger
-
 SpeculativeFlushMode: TypeAlias = Literal["padded_gated", "learned"]
 
 # The decoder sometimes sends the last word one step after its flush reply.
@@ -30,7 +28,7 @@ _ACK_TIMEOUT = 0.600
 
 @lru_cache(maxsize=1)
 def _model() -> tuple[NDArray[np.float64], float, float]:
-    # Exported by examples/reecall/horizons/evaluate.py. Scaling is folded into the weights.
+    # Feature scaling is folded into the weights.
     data = json.loads(files(__package__).joinpath("_horizons.json").read_bytes())
     return np.asarray(data["weights"], dtype=float), data["bias"], data["threshold"]
 
@@ -210,5 +208,4 @@ class Speculation:
         finalize = self._finalize
         self.reset()
         if finalize is not None:
-            logger.debug("Reusing Gradium speculative flush")
             finalize()

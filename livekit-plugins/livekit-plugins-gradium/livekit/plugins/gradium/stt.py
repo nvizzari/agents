@@ -628,14 +628,6 @@ class SpeechStream(stt.SpeechStream):
                         return
 
                 if flush_id is not None:
-                    if speculation is not None:
-                        logger.debug(
-                            "Sending Gradium flush",
-                            extra={
-                                "speculative": flush_id == speculation.flush_id,
-                                "flush_id": flush_id,
-                            },
-                        )
                     try:
                         await ws.send_str(json.dumps({"type": "flush", "flush_id": flush_id}))
                     except (aiohttp.ClientError, ConnectionError):

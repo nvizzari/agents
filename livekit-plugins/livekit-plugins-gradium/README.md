@@ -132,9 +132,8 @@ the backchannel filter to the combined phrase. Set `preflight_trigger=None`
 to suppress draft generation while retaining early transcription.
 
 LiveKit controls playback. A short silence alone cannot establish that the caller
-has finished. Check [the paired replay](../../examples/reecall/SINGLE_FLUSH.md)
-for the latency and interruption tradeoffs. The [training recipe](../../examples/reecall/horizons/README.md)
-uses clips from LiveKit's [EoT Benchmark](https://huggingface.co/datasets/livekit/eot-bench-data)
+has finished. The classifier was trained on clips from
+LiveKit's [EoT Benchmark](https://huggingface.co/datasets/livekit/eot-bench-data)
 under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
 ### Observing inactivity estimates
@@ -149,8 +148,7 @@ inactivity. For example, `step.inactivity.get(1.0)` reads the one-second estimat
 when the model provides it. `step.audio_duration` is the duration of audio the
 server has processed, in seconds. Use the local receipt time to measure latency.
 Keep a history for each `step.stream` and reset it when `step.step_index` stops
-increasing by one. The [Reecall detector](../../examples/reecall/horizon_detector.py)
-shows how to combine that history with recent audio levels.
+increasing by one.
 
 ### Low-latency voice agent
 
@@ -240,8 +238,8 @@ await session.start(
 )
 ```
 
-See the [reecall benchmark](../../examples/reecall/README.md) to compare the
-energy detector with Silero or try different settings on a recorded utterance.
+The [Reecall example](../../examples/reecall/README.md) shows how to configure
+voice detection and user focus for a live session.
 
 ## Ignoring acknowledgements during playback
 
@@ -283,5 +281,4 @@ Choose the word list for the language and the questions your agent asks. A short
 “yes” can carry important information. With `min_words=1`, the agent waits for
 a recognized word before pausing, which can slow down genuine requests to stop.
 Omit that setting for faster interruptions. LiveKit can then pause playback before
-the filter has heard a word. See the [Reecall experiments](../../examples/reecall/EXPERIMENTS.md)
-for measured trade-offs.
+the filter has heard a word.
