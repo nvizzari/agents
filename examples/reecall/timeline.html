@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reecall · Turn latency</title>
+<style>
+:root {color-scheme:light dark; font:14px var(--font-sans,system-ui);color:var(--foreground,CanvasText)}
+body {margin:0 auto;max-width:920px}
+header,.axis,.line {display:flex;align-items:center;gap:12px}
+header {justify-content:space-between;flex-wrap:wrap}
+select {font:inherit;color:inherit;background:var(--card,Canvas);border:1px solid var(--border,GrayText);padding:6px;border-radius:6px}
+strong {font-size:23px;font-variant-numeric:tabular-nums}
+small,footer,.axis {color:var(--muted-foreground,GrayText);font-size:12px}
+.line {height:50px}
+.axis {margin:20px 0 4px}
+.label {width:145px;flex-shrink:0}
+.label small {display:block;margin-top:3px}
+.track {position:relative;flex:1;height:100%;background:repeating-linear-gradient(to right,var(--border,#8884) 0 1px,transparent 1px 25%);border-right:1px solid var(--border,#8884)}
+.scale {display:flex;flex:1;justify-content:space-between;font-variant-numeric:tabular-nums}
+.bar {position:absolute;top:17px;height:16px;border-radius:4px;min-width:2px}
+.value {width:64px;text-align:right;font:12px var(--font-mono,monospace)}
+footer {line-height:1.55;margin-top:14px}
+@media(max-width:500px){.label{width:103px;font-size:12px}.value{width:47px;font-size:11px}.line,.axis{gap:6px}.label small{font-size:10px}.scale{font-size:10px}}
+</style>
+<header><div><small>Speech end → first reply audio</small><br><strong id="total"></strong></div>
+<select id="pick" aria-label="Recorded turn"></select></header>
+<div id="chart"></div><footer id="note"></footer>
+<script>
+const rows=/*DATA*/;
+const $=id=>document.getElementById(id), round=Math.round;
+rows.forEach((r,i)=>$('pick').add(new Option(`${r.vad || "silero"} · Run ${i+1} · Turn ${r.turn} · ${round(r.e2e_latency_ms)} ms${r.interrupted?' · interrupted':''}`,i)));
+function draw(){
+ const r=rows[$('pick').selectedIndex], end=r.e2e_latency_ms;
+ const stages=[['Transcript final',0,r.transcription_delay_ms,1],['Turn confirmed',0,r.end_of_turn_delay_ms,2]];
+ for(const [name,a,b] of r.spans||[]) stages.push([name==='LLM'?'LLM first token':name==='TTS'?'TTS first audio':name,a,b,name==='LLM'?3:name==='TTS'?4:5]);
+ const left=Math.min(0,...stages.map(s=>s[1])), right=Math.max(end,...stages.map(s=>s[2]??0)), range=right-left||1;
+ $('total').textContent=round(end)+' ms';
+ $('chart').innerHTML='<div class="axis"><div class="label">Elapsed time</div><div class="scale"></div><div class="value">ms</div></div>';
+ for(let i=0;i<=4;i++){const tick=document.createElement('span');tick.textContent=round(left+range*i/4);document.querySelector('.scale').append(tick)}
+ for(const [label,a,b,c] of stages){
+  if(!Number.isFinite(b))continue;
+  const line=document.createElement('div');line.className='line';
+  line.innerHTML='<div class="label"><span></span><small></small></div><div class="track"><div class="bar"></div></div><div class="value"></div>';
+  line.querySelector('span').textContent=label;
+  line.querySelector('small').textContent=round(a)+' – '+round(b)+' ms';
+  line.querySelector('.value').textContent=round(b-a)+' ms';
+  const bar=line.querySelector('.bar');
+  Object.assign(bar.style,{left:100*(a-left)/range+'%',width:100*(b-a)/range+'%',background:`var(--chart-${c},${['','#3285c7','#168471','#9759cc','#d47a1e','#af5265'][c]})`});
+  $('chart').append(line)
+ }
+ const llm=stages.find(s=>s[0]==='LLM first token');
+ const overlap=llm?Math.min(llm[2],r.end_of_turn_delay_ms)-llm[1]:0;
+ $('note').textContent=(overlap>0?`The LLM started ${round(r.end_of_turn_delay_ms-llm[1])} ms before turn confirmation. `:'')+
+ (r.spans?'TTS includes text buffering. ':'No node timestamps in this recording. ')+
+ 'Intervals overlap. Remote playback is excluded.';
+}
+$('pick').onchange=draw;draw();
+</script>

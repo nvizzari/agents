@@ -111,3 +111,52 @@ def test_focus_toggle_keeps_stereo_timing_and_resets_calibration():
     assert focus._process(quiet) is quiet
     focus.enabled = True
     assert focus._process(quiet) is quiet
+
+
+def test_custom_focus_settings_survive_toggle_and_count_partial_frames():
+    focus = UserFocus(
+        enabled=True,
+        frame_ms=20,
+        calibration_ms=30,
+        update_ms=10,
+        window_ms=60,
+        hold_ms=0,
+        margin_db=6,
+        speech_rms=1800,
+        percentile=1.0,
+        fall_db_per_s=0,
+        others_margin_db=3,
+    )
+
+    def frame(level: int) -> rtc.AudioFrame:
+        return rtc.AudioFrame(level.to_bytes(2, "little") * 160, 16000, 1, 160)
+
+    for _ in range(2):
+        for _ in range(2):
+            focus._process(frame(3000))
+        quiet = frame(1000)
+        assert focus._process(quiet) is quiet
+        focus._process(frame(3000))
+        assert not any(focus._process(quiet).data)
+        focus.enabled = False
+        focus.enabled = True
+
+
+@pytest.mark.parametrize(
+    "option,value",
+    [
+        ("frame_ms", 0),
+        ("window_ms", 0),
+        ("hold_ms", -1),
+        ("calibration_ms", -1),
+        ("update_ms", 0),
+        ("percentile", 1.1),
+        ("others_margin_db", -1),
+        ("fall_db_per_s", float("nan")),
+        ("margin_db", -1),
+        ("speech_rms", 32768),
+    ],
+)
+def test_invalid_focus_options(option, value):
+    with pytest.raises(ValueError, match=option):
+        UserFocus(**{option: value})

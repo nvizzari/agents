@@ -20,6 +20,7 @@ from .stt import (
 )
 from .tts import TTS
 from .user_focus import UserFocus
+from .vad import VAD
 from .version import __version__
 
 __all__ = [
@@ -31,6 +32,7 @@ __all__ = [
     "logger",
     "TTS",
     "UserFocus",
+    "VAD",
     "__version__",
 ]
 

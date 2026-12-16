@@ -1,0 +1,5 @@
+*.jsonl
+.env
+__pycache__/
+/*.html
+!timeline.html

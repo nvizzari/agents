@@ -108,3 +108,69 @@ interruptions with Silero VAD. Install the Gradium and Silero plugins, set
   the greeting. It sends the agent context and tools with a one-token output limit.
   Cache eligibility and reuse depend on the provider, routing and prefix length.
   Compare cached input tokens and first-reply latency on representative prompts.
+
+### Local energy VAD
+
+Gradium’s local voice activity detector (VAD) measures the volume of mono 16-bit
+PCM audio. A loud background sound can trigger it. The detector runs independently
+of the STT service’s inactivity predictions. LiveKit decides when to commit the turn.
+
+| VAD option | Default | What it controls |
+| --- | ---: | --- |
+| `rms_threshold` | 300 | A window counts as speech if its root mean square (RMS) amplitude exceeds this value. Raise it to ignore more background noise. |
+| `window_ms` | 20 | The detector takes one volume measurement per window. Shorter windows give finer timing. Each window must contain a whole number of samples. |
+| `min_speech_ms` | 100 | The volume must stay above the threshold for this long before the detector reports the start of speech. A longer interval helps ignore clicks. |
+| `min_silence_ms` | 300 | The volume must stay at or below the threshold for this long before the detector reports the end of speech. A longer interval allows more time between words. |
+
+The detector rounds both minimum durations up to whole windows. For example, a
+110 ms minimum with 20 ms windows takes effect after six windows, or 120 ms.
+
+### User focus
+
+`UserFocus` replaces quiet sounds with silence before they reach the VAD and STT.
+It assumes the caller is the loudest speaker near the microphone. It cannot
+separate equally loud voices.
+
+| User focus option | Default | What it controls |
+| --- | ---: | --- |
+| `enabled` | `False` | Set this to `True` to filter audio. Switching it on or off clears the learned levels and keeps your settings. |
+| `margin_db` | 12 | After calibration, the filter mutes sounds more than this many decibels below the caller’s estimated volume. A larger margin lets quieter sounds through. |
+| `speech_rms` | 300 | Only audio above this RMS amplitude contributes to the volume estimates. The filter can still pass quieter audio through. |
+| `frame_ms` | 10 | The filter divides each incoming frame into slices of at most this many milliseconds and checks each slice separately. |
+| `calibration_ms` | 1500 | The filter needs this much speech while the agent is silent before it can estimate the caller’s volume. It also waits for the first update interval to elapse. |
+| `hold_ms` | 300 | When the volume drops below the threshold, the filter keeps passing audio for this long to preserve soft word endings. Set it to zero to mute immediately. |
+| `window_ms` | 3000 | Each volume estimate uses this much recent speech. A longer history makes the estimate less sensitive to brief changes. |
+| `fall_db_per_s` | 0.1 | The caller’s estimated volume can fall by at most this many decibels per second of speech. The limit applies only to decreases. Zero prevents it from falling. |
+| `percentile` | 0.9 | The filter uses the 90th percentile of recent volume measurements by default. Choose a value from 0 (quietest) to 1 (loudest) for both estimates. |
+| `update_ms` | 500 | The filter collects this much additional speech between updates to the caller’s estimated volume. |
+| `others_margin_db` | 6 | During calibration, the filter uses sounds heard while the agent speaks as a reference. It passes sounds at least this many decibels above that level. Without a reference, it passes all audio. |
+
+Both processors take durations in whole milliseconds. Only `hold_ms` and
+`calibration_ms` can be zero. Both RMS thresholds use
+16-bit PCM amplitude units in the range `0 <= value < 32768`. Decibel margins and
+the rate of decrease must be nonnegative.
+
+### Using both processors
+
+The example below shows the default settings. Set `focus.enabled = True` to
+start filtering. Create a separate filter for each caller.
+
+```python
+detector = gradium.VAD(
+    rms_threshold=300, window_ms=20, min_speech_ms=100, min_silence_ms=300,
+)
+focus = gradium.UserFocus(
+    enabled=False, speech_rms=300, margin_db=12, frame_ms=10,
+    calibration_ms=1500, hold_ms=300, window_ms=3000, update_ms=500,
+    percentile=0.9, fall_db_per_s=0.1, others_margin_db=6,
+)
+session = AgentSession(vad=detector, stt=gradium.STT(), llm=llm, tts=gradium.TTS())
+focus.attach(session)
+await session.start(
+    agent=agent, room=ctx.room,
+    room_options=room_io.RoomOptions(audio_input=room_io.AudioInputOptions(noise_cancellation=focus)),
+)
+```
+
+See the [reecall benchmark](../../examples/reecall/README.md) to compare the
+energy detector with Silero or try different settings on a recorded utterance.
