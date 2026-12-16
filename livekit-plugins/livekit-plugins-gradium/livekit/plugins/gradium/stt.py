@@ -29,6 +29,7 @@ from typing import Any, Literal, TypeAlias, TypedDict, get_args
 
 import aiohttp
 
+from livekit import rtc
 from livekit.agents import (
     DEFAULT_API_CONNECT_OPTIONS,
     APIConnectionError,
@@ -41,6 +42,7 @@ from livekit.agents import (
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import AudioBuffer, is_given
 
+from ._speculative import Speculation, SpeculativeFlushMode
 from .api import ws_headers
 from .log import log_server_message, logger
 from .models import LogLevel
@@ -108,6 +110,9 @@ class STTJsonConfig(TypedDict, total=False):
     # gives a more accurate transcript, but words arrive later and the flush at the end of
     # a turn has more to return. The range depends on the model; the server default is 10.
     delay_in_frames: int
+    # Extra silent frames decoded before acknowledging a flush. More frames can
+    # complete a trailing word but make the server take longer to answer.
+    additional_flush_frames: int
     keywords: STTKeywords
 
 
@@ -132,6 +137,8 @@ class STTOptions:
     # When to preview the words of the turn as a PREFLIGHT_TRANSCRIPT so the session can
     # start generating before the turn is finalized; None disables the preview.
     preflight_trigger: PreflightTrigger | None = "vad_trip"
+    # Prepare a transcript early, leaving the final turn decision to LiveKit.
+    speculative_flush: SpeculativeFlushMode | None = None
     backchannel_filter: Callable[[str], bool] | None = None
     # Lowest level of the server's log messages to receive; None asks for none.
     log_level: LogLevel | None = None
@@ -219,7 +226,28 @@ def _merge_json_config(
     return resolved, config
 
 
-class STT(stt.STT):
+@dataclass(frozen=True)
+class VADStep:
+    """One Gradium inactivity estimate for audio received on a single stream.
+
+    Attributes:
+        stream: Stream that supplied the audio. Keep independent histories when
+            more than one stream uses the same STT instance.
+        step_index: Index of this audio frame on the current WebSocket connection.
+            A reconnect restarts the count.
+        audio_duration: Seconds of caller audio processed on this connection.
+            This excludes the silence the server inserts to flush the decoder.
+        inactivity: Probability of inactivity at each prediction horizon in seconds.
+            Use the horizon as the key because different models can report different horizons.
+    """
+
+    stream: SpeechStream
+    step_index: int
+    audio_duration: float
+    inactivity: dict[float, float]
+
+
+class STT(stt.STT[Literal["vad_step"]]):
     def __init__(
         self,
         *,
@@ -236,6 +264,7 @@ class STT(stt.STT):
         vad_flush: NotGivenOr[bool] = NOT_GIVEN,
         vad_start_threshold: float | None = None,
         preflight_trigger: PreflightTrigger | None = "vad_trip",
+        speculative_flush: SpeculativeFlushMode | None = None,
         backchannel_filter: Callable[[str], bool] | None = None,
         temperature: float | None = None,
         language: NotGivenOr[str] = NOT_GIVEN,
@@ -266,6 +295,16 @@ class STT(stt.STT):
                 the LLM request from the preview and only restarts it if the final
                 transcript differs: a turn where words were still held by the model delay at
                 the trip costs one cancelled request.
+            speculative_flush: Prepare a transcript before LiveKit asks for a final.
+                Use with a local VAD and LiveKit endpointing that calls stream.flush().
+                "padded_gated" flushes after 300 ms of quiet, adds four decoder
+                frames by default and waits for LiveKit before releasing a draft.
+                It allows extra time to resume speaking when Gradium predicts a
+                short pause. "learned" combines recent volume and five Gradium
+                inactivity estimates and can release a draft before LiveKit asks.
+                Both modes replace automatic Gradium turn endings. Resumed speech
+                or new words invalidate an early result. Set preflight_trigger=None
+                to suppress draft generation. None keeps ordinary STT behavior.
             backchannel_filter: Optional callback that receives the words heard so far.
                 Return True to withhold a short acknowledgement while the agent speaks.
                 If more words change the decision, the next interim transcript includes
@@ -302,6 +341,11 @@ class STT(stt.STT):
                 f"unknown preflight_trigger {preflight_trigger!r}, "
                 f"expected one of {get_args(PreflightTrigger)} or None"
             )
+
+        if speculative_flush is not None and speculative_flush not in get_args(
+            SpeculativeFlushMode
+        ):
+            raise ValueError("speculative_flush must be 'padded_gated', 'learned' or None")
 
         if vad_confirm_steps < 0:
             raise ValueError(f"vad_confirm_steps must be >= 0, got {vad_confirm_steps}")
@@ -350,6 +394,9 @@ class STT(stt.STT):
             keyword_boost=keyword_boost,
         )
 
+        if speculative_flush == "padded_gated":
+            json_config.setdefault("additional_flush_frames", 4)
+
         self._opts = STTOptions(
             sample_rate=sample_rate,
             buffer_size_seconds=buffer_size_seconds,
@@ -358,6 +405,7 @@ class STT(stt.STT):
             vad_confirm_steps=vad_confirm_steps,
             vad_start_threshold=vad_start_threshold,
             preflight_trigger=preflight_trigger,
+            speculative_flush=speculative_flush,
             backchannel_filter=backchannel_filter,
             language=resolved_language,
             json_config=json_config,
@@ -470,10 +518,47 @@ class SpeechStream(stt.SpeechStream):
         # ids of the caller flushes still in the input channel, not yet sent to the server
         self._queued_manual_flushes: collections.deque[int] = collections.deque()
 
+        self._speculation = (
+            Speculation(opts.speculative_flush, start=self._start_preview, fallback=self._flush_now)
+            if opts.speculative_flush is not None
+            else None
+        )
+
+    def _start_preview(self) -> int:
+        self._flush_count += 1
+        self._input_ch.send_nowait(self._VADFlush(self._flush_count))
+        return self._flush_count
+
+    def push_frame(self, frame: rtc.AudioFrame) -> None:
+        super().push_frame(frame)
+        if self._speculation is not None:
+            self._speculation.audio(frame)
+
     def flush(self) -> None:
+        if self._speculation is not None:
+            self._check_input_not_ended()
+            self._check_not_closed()
+            if self._speculation.confirm():
+                return
+        self._flush_now()
+
+    def _flush_now(self) -> None:
+        if self._speculation is not None:
+            self._speculation.reset()
         super().flush()
         self._flush_count += 1
         self._queued_manual_flushes.append(self._flush_count)
+
+    def end_input(self) -> None:
+        # Drain everything, including any resampler tail, on a real final flush.
+        if self._speculation is not None:
+            self._speculation.invalidate()
+        super().end_input()
+
+    async def aclose(self) -> None:
+        if self._speculation is not None:
+            self._speculation.reset()
+        await super().aclose()
 
     def update_options(
         self,
@@ -491,6 +576,7 @@ class SpeechStream(stt.SpeechStream):
         when something went wrong.
         """
 
+        speculation = self._speculation
         drain_started = asyncio.Event()
         # whether this connection produced words; a failed end_of_stream then ends with them
         words_received = False
@@ -511,6 +597,9 @@ class SpeechStream(stt.SpeechStream):
             async for data in self._input_ch:
                 flush_id: int | None = None
                 if isinstance(data, self._VADFlush):
+                    if speculation is not None and speculation.flush_id != data.flush_id:
+                        # Speech resumed while the marker was queued, or the socket changed.
+                        continue
                     # the flush covers the audio sent so far, so push the partial frame
                     # still buffered first
                     frames = audio_bstream.flush()
@@ -539,6 +628,14 @@ class SpeechStream(stt.SpeechStream):
                         return
 
                 if flush_id is not None:
+                    if speculation is not None:
+                        logger.debug(
+                            "Sending Gradium flush",
+                            extra={
+                                "speculative": flush_id == speculation.flush_id,
+                                "flush_id": flush_id,
+                            },
+                        )
                     try:
                         await ws.send_str(json.dumps({"type": "flush", "flush_id": flush_id}))
                     except (aiohttp.ClientError, ConnectionError):
@@ -658,6 +755,8 @@ class SpeechStream(stt.SpeechStream):
 
             def _send_preflight() -> None:
                 nonlocal preflight_text
+                if self._opts.preflight_trigger is None:
+                    return
                 text = " ".join(buffered_text)
                 if not text or text == preflight_text or withheld_start is not None:
                     return
@@ -754,6 +853,8 @@ class SpeechStream(stt.SpeechStream):
 
                 try:
                     if type_ == "text":
+                        if speculation is not None:
+                            speculation.word()
                         words_received = True
                         speech_end = 0.0
                         if flush_replied:
@@ -797,6 +898,23 @@ class SpeechStream(stt.SpeechStream):
                         self._event_ch.send_nowait(event)
 
                     elif type_ == "step":
+                        # A detector may need the history before the first word.
+                        # Skip the server's initial estimates over padding.
+                        if data.get("total_duration_s", 0.0) > 0 and data.get("vad"):
+                            try:
+                                step = VADStep(
+                                    stream=self,
+                                    step_index=data.get("step_idx", 0),
+                                    audio_duration=data["total_duration_s"],
+                                    inactivity={
+                                        h["horizon_s"]: h["inactivity_prob"] for h in data["vad"]
+                                    },
+                                )
+                                if speculation is not None:
+                                    speculation.step(step.step_index, step.inactivity)
+                                self._stt.emit("vad_step", step)
+                            except Exception:
+                                logger.exception("Failed to deliver Gradium VAD step")
                         if not speaking:
                             start_threshold = self._opts.vad_start_threshold
                             vad_bucket = self._opts.vad_bucket
@@ -812,6 +930,10 @@ class SpeechStream(stt.SpeechStream):
                                 self._event_ch.send_nowait(
                                     stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH)
                                 )
+                            self._mark_provider_progress()
+                            continue
+                        if speculation is not None:
+                            # LiveKit owns the final boundary in both speculative modes.
                             self._mark_provider_progress()
                             continue
                         # A trip ends the turn: flush, and the `flushed` reply finalizes
@@ -846,7 +968,18 @@ class SpeechStream(stt.SpeechStream):
                     elif type_ == "flushed":
                         # the server returned every word the model delay held at the flush
                         flush_id = data.get("flush_id")
-                        if flush_id in manual_flushes:
+                        if (
+                            speculation is not None
+                            and flush_id is not None
+                            and flush_id == speculation.flush_id
+                        ):
+                            if buffered_text:
+                                speculation.acknowledged(
+                                    preview=_send_preflight, finalize=_finalize
+                                )
+                            else:
+                                speculation.invalidate()
+                        elif flush_id in manual_flushes:
                             manual_flushes.discard(flush_id)
                             if speaking:
                                 _finalize()
@@ -903,6 +1036,8 @@ class SpeechStream(stt.SpeechStream):
                     break
                 self._reconnect_event.clear()
             finally:
+                if speculation is not None:
+                    speculation.reset()
                 if ws is not None:
                     await ws.close()
 

@@ -1533,3 +1533,270 @@ async def test_backchannel_filter_exception_keeps_speech():
         await collector.drain(ws)
         ws.incoming.put_nowait(FLUSHED)
         assert _final_texts(await collector.wait_for(5)) == ["stop"]
+
+
+async def test_vad_steps_are_available_before_words_without_triggering_a_flush():
+    from livekit.plugins.gradium import STT, VADStep
+
+    session = _FakeSession()
+    client = STT(api_key="test-key", http_session=session, vad_bucket=None)
+    steps: list[VADStep] = []
+    client.on("vad_step", steps.append)
+    stream = client.stream()
+    try:
+        collector = _EventCollector(stream)
+        ws = session.ws
+        ws.incoming.put_nowait(_vad_step(0, SILENT))
+        ws.incoming.put_nowait(_vad_step(1, (0.8, 0.6, 0.5, 0.2)))
+        ws.incoming.put_nowait(_text("hello"))
+        ws.incoming.put_nowait(_vad_step(2, SILENT))
+        await collector.drain(ws)
+        assert [step.step_index for step in steps] == [1, 2]
+        assert steps[0].stream is stream
+        assert steps[0].audio_duration == pytest.approx(0.08)
+        assert steps[0].inactivity == {0.5: 0.8, 1.0: 0.6, 2.0: 0.5, 3.0: 0.2}
+        assert not _final_texts(collector.events)
+        assert not any(m["type"] == "flush" for m in ws.sent)
+    finally:
+        await stream.aclose()
+
+
+async def test_vad_step_listener_failure_does_not_skip_builtin_endpointing():
+    async with _open_stream() as (ws, stream, collector):
+
+        def broken(step):
+            raise TypeError("listener failed")
+
+        stream._stt.on("vad_step", broken)
+        ws.incoming.put_nowait(_text("hello"))
+        ws.incoming.put_nowait(_vad_step(1, SILENT))
+        await collector.drain(ws)
+        ws.incoming.put_nowait(FLUSHED)
+        assert _final_texts(await collector.wait_for(5)) == ["hello"]
+
+
+def _spec_audio(stream, *, voice_ms=100, quiet_ms=300, rate=16000, chunk_ms=10):
+    """Split the detector windows over several microphone packets."""
+    for duration, sample in ((voice_ms, b"\x00\x08"), (quiet_ms, b"\x00\x00")):
+        size = rate * chunk_ms // 1000
+        for _ in range(duration // chunk_ms):
+            stream.push_frame(rtc.AudioFrame(sample * size, rate, 1, size))
+
+
+def test_speculative_mode_validation_and_config_isolation():
+    from livekit.plugins.gradium import STT
+
+    with pytest.raises(ValueError, match="speculative_flush"):
+        STT(api_key="test-key", speculative_flush="typo")
+    config = {"language": "de"}
+    padded = STT(api_key="test-key", speculative_flush="padded_gated", extra_json_config=config)
+    assert padded._opts.json_config["additional_flush_frames"] == 4
+    assert config == {"language": "de"}
+    for mode in (None, "learned"):
+        assert (
+            "additional_flush_frames"
+            not in STT(api_key="test-key", speculative_flush=mode)._opts.json_config
+        )
+    explicit = STT(
+        api_key="test-key",
+        speculative_flush="padded_gated",
+        extra_json_config={"additional_flush_frames": 2},
+    )
+    assert explicit._opts.json_config["additional_flush_frames"] == 2
+
+
+@pytest.mark.parametrize("confirm_first", [False, True])
+async def test_padded_preview_waits_for_livekit_and_rearms_across_turns(confirm_first):
+    async with _open_stream(speculative_flush="padded_gated") as (ws, stream, collector):
+        for turn, word in enumerate(("first", "second"), 1):
+            _spec_audio(stream, quiet_ms=280)
+            ws.incoming.put_nowait(_text(word))
+            ws.incoming.put_nowait(_vad_step(turn, SILENT))
+            await collector.drain(ws)
+            assert len(ws.sent_of("flush")) == turn - 1
+            _spec_audio(stream, voice_ms=0, quiet_ms=20)
+            flush = (await ws.wait_sent("flush", turn))[-1]
+            if confirm_first:
+                stream.flush()
+            ws.incoming.put_nowait({"type": "flushed", "flush_id": flush["flush_id"]})
+            await collector.drain(ws)
+            if not confirm_first:
+                assert _preflights(collector.events) == ([] if turn == 1 else ["first"])
+                stream.flush()
+            assert len(_final_texts(collector.events)) == turn - 1
+            await asyncio.sleep(0.1)
+            assert _final_texts(collector.events) == ["first", "second"][:turn]
+            assert len(ws.sent_of("flush")) == turn
+        assert _preflights(collector.events) == ["first", "second"]
+        assert ws.sent_of("setup")[0]["json_config"]["additional_flush_frames"] == 4
+
+
+async def test_padded_guard_keeps_listening_when_the_pause_looks_short():
+    async with _open_stream(speculative_flush="padded_gated") as (ws, stream, collector):
+        _spec_audio(stream)
+        await ws.wait_sent("flush")
+        ws.incoming.put_nowait(_text("book"))
+        ws.incoming.put_nowait(_vad_step(1, (0.9, 0.6, 0.3, 0.1)))
+        ws.incoming.put_nowait(FLUSHED)
+        await collector.drain(ws)
+        stream.flush()
+        await asyncio.sleep(0.2)
+        assert _preflights(collector.events) == ["book"]
+        assert not _final_texts(collector.events)
+        _spec_audio(stream, voice_ms=40, quiet_ms=0)
+        flush = (await ws.wait_sent("flush", 2))[-1]
+        await asyncio.sleep(0.5)
+        assert not _final_texts(collector.events)
+        ws.incoming.put_nowait(_text("tomorrow"))
+        ws.incoming.put_nowait({"type": "flushed", "flush_id": flush["flush_id"]})
+        await collector.drain(ws)
+        assert _final_texts(collector.events) == ["book tomorrow"]
+
+
+async def test_weak_horizons_do_not_hold_a_final_forever():
+    async with _open_stream(speculative_flush="padded_gated", preflight_trigger=None) as (
+        ws,
+        stream,
+        collector,
+    ):
+        _spec_audio(stream, rate=48000, chunk_ms=20)
+        await ws.wait_sent("flush")
+        ws.incoming.put_nowait(_text("done"))
+        stream.flush()
+        ws.incoming.put_nowait(FLUSHED)
+        await asyncio.sleep(0.55)
+        assert not _preflights(collector.events)
+        assert _final_texts(collector.events) == ["done"]
+        assert len(ws.sent_of("flush")) == 1
+
+
+async def test_learned_preview_requires_five_contiguous_steps_and_preserves_late_words():
+    async with _open_stream(speculative_flush="learned") as (ws, stream, collector):
+        _spec_audio(stream, chunk_ms=20)
+        ws.incoming.put_nowait(_text("not"))
+        for index in (1, 2, 4, 5, 6, 7):
+            ws.incoming.put_nowait(_vad_step(index, (0.1, 0.07, 0.03, 0.01)))
+        await collector.drain(ws)
+        assert not ws.sent_of("flush")
+        ws.incoming.put_nowait(_vad_step(8, SILENT))
+        await ws.wait_sent("flush")
+        ws.incoming.put_nowait(FLUSHED)
+        await collector.drain(ws)
+        assert _preflights(collector.events) == ["not"]
+        assert not _final_texts(collector.events)
+        stream.flush()
+        ws.incoming.put_nowait(_text("today"))
+        latest = (await ws.wait_sent("flush", 2))[-1]
+        ws.incoming.put_nowait(FLUSHED)
+        await collector.drain(ws)
+        assert not _final_texts(collector.events)
+        ws.incoming.put_nowait({"type": "flushed", "flush_id": latest["flush_id"]})
+        await collector.drain(ws)
+        assert _final_texts(collector.events) == ["not today"]
+
+
+@pytest.mark.parametrize("reply", ["empty", "wrong_id", "missing"])
+async def test_unusable_speculation_retries_an_ordinary_flush(reply):
+    async with _open_stream(speculative_flush="padded_gated") as (ws, stream, collector):
+        _spec_audio(stream)
+        await ws.wait_sent("flush")
+        stream.flush()
+        if reply == "empty":
+            ws.incoming.put_nowait(FLUSHED)
+        if reply == "wrong_id":
+            ws.incoming.put_nowait({"type": "flushed", "flush_id": 999})
+        latest = (await ws.wait_sent("flush", 2))[-1]
+        ws.incoming.put_nowait(_text("hello"))
+        ws.incoming.put_nowait(FLUSHED)
+        await collector.drain(ws)
+        assert not _final_texts(collector.events)
+        ws.incoming.put_nowait({"type": "flushed", "flush_id": latest["flush_id"]})
+        await collector.drain(ws)
+        assert _final_texts(collector.events) == ["hello"]
+
+
+async def test_speculation_preserves_withheld_prefix_and_never_previews_acknowledgement():
+    async with _open_stream(
+        speculative_flush="padded_gated", backchannel_filter=lambda s: s == "ok"
+    ) as (ws, stream, collector):
+        _spec_audio(stream)
+        await ws.wait_sent("flush")
+        ws.incoming.put_nowait(_text("ok"))
+        ws.incoming.put_nowait(FLUSHED)
+        await collector.drain(ws)
+        stream.flush()
+        ws.incoming.put_nowait(_text("stop"))
+        latest = (await ws.wait_sent("flush", 2))[-1]
+        ws.incoming.put_nowait({"type": "flushed", "flush_id": latest["flush_id"]})
+        await collector.drain(ws)
+        assert not _preflights(collector.events)
+        assert _final_texts(collector.events) == ["ok stop"]
+
+
+async def test_speculative_callback_cannot_outlive_a_closed_stream():
+    async with _open_stream(speculative_flush="padded_gated") as (ws, stream, collector):
+        _spec_audio(stream)
+        await ws.wait_sent("flush")
+        stream.flush()
+    await asyncio.sleep(1)
+    assert not _final_texts(collector.events)
+    assert len(ws.sent_of("flush")) == 1
+
+
+async def test_speculative_flush_id_is_not_reused_after_reconnect():
+    async with _open_stream(speculative_flush="padded_gated") as (ws, stream, collector):
+        _spec_audio(stream)
+        await ws.wait_sent("flush")
+        ws.incoming.put_nowait(_text("old"))
+        ws.incoming.put_nowait(FLUSHED)
+        await collector.drain(ws)
+        stream.update_options(buffer_size_seconds=0.1)
+        await ws.wait_sent("setup", 2)
+        _spec_audio(stream)
+        second = (await ws.wait_sent("flush", 2))[-1]
+        assert second["flush_id"] > 1
+        ws.incoming.put_nowait(_text("new"))
+        stream.flush()
+        ws.incoming.put_nowait(FLUSHED)
+        await collector.drain(ws)
+        assert not _preflights(collector.events)
+        assert not _final_texts(collector.events)
+        ws.incoming.put_nowait(_vad_step(1, SILENT))
+        ws.incoming.put_nowait({"type": "flushed", "flush_id": second["flush_id"]})
+        await asyncio.sleep(0.2)
+        assert _final_texts(collector.events) == ["new"]
+
+
+async def test_drain_cannot_reuse_a_preview_instead_of_flushing_the_tail():
+    async with _open_stream(speculative_flush="padded_gated") as (ws, stream, collector):
+        _spec_audio(stream)
+        await ws.wait_sent("flush")
+        ws.incoming.put_nowait(_text("all"))
+        ws.incoming.put_nowait(FLUSHED)
+        await collector.drain(ws)
+        stream.end_input()
+        await ws.wait_sent("end_of_stream")
+        final = ws.sent_of("flush")[-1]
+        assert final["flush_id"] != 1
+        ws.incoming.put_nowait(_text("done"))
+        ws.incoming.put_nowait({"type": "flushed", "flush_id": final["flush_id"]})
+        ws.incoming.put_nowait(EOS)
+        await collector.drain(ws)
+        assert _final_texts(collector.events) == ["all done"]
+
+
+async def test_padded_guard_releases_as_soon_as_sustained_silence_is_likely():
+    async with _open_stream(speculative_flush="padded_gated") as (ws, stream, collector):
+        _spec_audio(stream)
+        await ws.wait_sent("flush")
+        ws.incoming.put_nowait(_text("hello"))
+        ws.incoming.put_nowait(FLUSHED)
+        stream.flush()
+        await asyncio.sleep(0.15)
+        assert not _final_texts(collector.events)
+        ws.incoming.put_nowait(_vad_step(1, SILENT))
+        await collector.drain(ws)
+        assert _final_texts(collector.events) == ["hello"]
+        await asyncio.sleep(0.5)
+        assert _final_texts(collector.events) == ["hello"]
+        assert len(ws.sent_of("flush")) == 1

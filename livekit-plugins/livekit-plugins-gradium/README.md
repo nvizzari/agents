@@ -19,7 +19,7 @@ You also need to deploy a model to Gradium and will need your model endpoint to 
 
 ## Preemptive generation
 
-The STT ends a turn when the server's VAD detects a pause: it asks the server to flush the words
+By default the STT ends a turn when the server's VAD detects a pause. It asks the server to flush the words
 the model still holds, and emits the final transcript on the server's reply. Before that, as soon
 as the VAD trips, it sends a `PREFLIGHT_TRANSCRIPT` with the words heard so far. With preemptive generation (on by default), the
 LLM request starts earlier and only restarts if the final transcript differs.
@@ -83,6 +83,74 @@ The trade-off:
   an extra flush request, and a second preview if the words changed.
 - A sound the model does not transcribe (a breath, an "mm") while the VAD stays above the
   threshold does not keep the turn open.
+
+### Choosing a speculative flush mode
+
+A speculative flush asks Gradium for the words it still holds before LiveKit
+requests the final transcript. Choose one mode per recognizer. The default is
+`None`, which keeps the normal Gradium VAD behavior.
+
+```python
+from livekit.agents import AgentSession, inference
+from livekit.plugins import gradium, silero
+
+session = AgentSession(
+    stt=gradium.STT(speculative_flush="padded_gated"),  # or "learned"
+    vad=silero.VAD.load(min_silence_duration=0.48),
+    turn_handling={
+        "turn_detection": inference.TurnDetector(version="v1"),
+        "endpointing": {"mode": "fixed", "min_delay": 0.72, "max_delay": 2.5},
+    },
+)
+```
+
+Both modes need a caller that invokes `stream.flush()` at the end of each turn.
+LiveKit does this with a local VAD and either VAD endpointing or an external
+turn detector. Avoid `turn_detection="stt"` with these modes. They replace
+Gradium's automatic turn endings, so `vad_threshold` and `vad_confirm_steps`
+no longer decide when a transcript becomes final.
+
+* **`padded_gated`** listens for 100 ms of speech above RMS 300 and then 300 ms
+  of quiet. Gradium decodes four extra frames of silence to help complete the last
+  word. Use `extra_json_config={"additional_flush_frames": 2}` to reduce that to two.
+  LiveKit must request the transcript before a draft can start. If Gradium’s
+  three-second inactivity estimate is below 0.70 or unavailable, the plugin
+  keeps listening for up to 480 ms after that request. A stronger estimate
+  releases the extra wait. Speech during the wait invalidates the early result.
+* **`learned`** starts a flush when the bundled classifier scores at least 0.75
+  after 100 ms of speech and 100 ms of quiet. It uses a −42 dBFS speech threshold,
+  recent audio levels and five steps of Gradium inactivity probabilities.
+  It can start a draft before LiveKit requests the transcript. Missing or
+  discontinuous steps prevent the classifier from using incomplete history.
+  The classifier runs locally with NumPy. Its weights ship with the plugin.
+
+Each mode uses the existing STT connection. The plugin allows at least 80 ms
+after the speculative reply for late words before reusing it as a final.
+If speech resumes, more words arrive, or the early reply is empty or missing,
+the plugin can request a fresh flush. It keeps the original words and applies
+the backchannel filter to the combined phrase. Set `preflight_trigger=None`
+to suppress draft generation while retaining early transcription.
+
+LiveKit controls playback. A short silence alone cannot establish that the caller
+has finished. Check [the paired replay](../../examples/reecall/SINGLE_FLUSH.md)
+for the latency and interruption tradeoffs. The [training recipe](../../examples/reecall/horizons/README.md)
+uses clips from LiveKit's [EoT Benchmark](https://huggingface.co/datasets/livekit/eot-bench-data)
+under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+### Observing inactivity estimates
+
+Register a synchronous callback with `stt.on("vad_step", callback)` to receive
+a `gradium.VADStep` as soon as the server processes audio, even before the first
+word. The event skips warmup frames and works with `vad_bucket=None`. It does
+not request a flush or change how the stream decides to end a turn.
+
+`step.inactivity` maps each prediction horizon in seconds to its probability of
+inactivity. For example, `step.inactivity.get(1.0)` reads the one-second estimate
+when the model provides it. `step.audio_duration` is the duration of audio the
+server has processed, in seconds. Use the local receipt time to measure latency.
+Keep a history for each `step.stream` and reset it when `step.step_index` stops
+increasing by one. The [Reecall detector](../../examples/reecall/horizon_detector.py)
+shows how to combine that history with recent audio levels.
 
 ### Low-latency voice agent
 

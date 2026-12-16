@@ -10,6 +10,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from ._speculative import SpeculativeFlushMode
 from .log import logger
 from .stt import (
     STT,
@@ -17,6 +18,7 @@ from .stt import (
     SpeechStream,
     STTJsonConfig,
     STTKeywords,
+    VADStep,
 )
 from .tts import TTS
 from .user_focus import UserFocus
@@ -29,10 +31,12 @@ __all__ = [
     "STTJsonConfig",
     "STTKeywords",
     "SpeechStream",
+    "SpeculativeFlushMode",
     "logger",
     "TTS",
     "UserFocus",
     "VAD",
+    "VADStep",
     "__version__",
 ]
 
