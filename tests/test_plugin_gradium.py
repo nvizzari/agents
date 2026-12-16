@@ -81,6 +81,8 @@ class FakeWebSocket:
         self._fail_send_on = fail_send_on
         self.close_code = close_code
         self._close_reason = close_reason
+        self.setup_sent = asyncio.Event()
+        self.closed = False
         self.sent: list[dict[str, Any]] = []
         self._exception: BaseException | None = None
 
@@ -94,6 +96,8 @@ class FakeWebSocket:
         if msg.get("type") == self._fail_send_on:
             raise aiohttp.ClientConnectionResetError("Cannot write to closing transport")
         self.sent.append(msg)
+        if msg["type"] == "setup":
+            self.setup_sent.set()
 
     async def receive(self, timeout: float | None = None) -> _Msg:
         if not self._frames:
@@ -111,6 +115,7 @@ class FakeWebSocket:
         return _Msg(self._ws_type.TEXT, json.dumps(frame))
 
     async def close(self) -> bool:
+        self.closed = True
         return True
 
     async def __aenter__(self) -> FakeWebSocket:
@@ -536,3 +541,46 @@ async def test_setup_asks_for_48khz_pcm_by_name(drain):
     await drain(tts, CONN_OPTS)
     assert ws.sent[0]["output_format"] == "pcm_48000"
     assert tts.sample_rate == 48000
+
+
+@pytest.mark.parametrize("drain", [_drain, _drain_stream])
+async def test_warm_socket_is_claimed_once(drain):
+    tts, session, ws = _make_tts([READY, AUDIO, EOS], tts_kwargs={"warm_socket_ttl": 10})
+    session._sockets.append(FakeWebSocket([READY]))
+    tts.prewarm()
+    tts.prewarm()
+    await tts._warm
+    assert [m["type"] for m in ws.sent] == ["setup"]
+    await drain(tts, CONN_OPTS)
+    await tts.aclose()
+    assert ws.closed
+    assert sum(m["type"] == "text" for m in ws.sent) == (2 if drain == _drain_stream else 1)
+    assert len(session.connects) == (2 if drain == _drain_stream else 1)
+
+
+@pytest.mark.parametrize("reason", ["voice", "expiry", "failed"])
+async def test_warm_socket_replaced(reason):
+    stale = FakeWebSocket(["close"] if reason == "failed" else [READY])
+    fresh = FakeWebSocket([READY, AUDIO, EOS])
+    tts = TTS(api_key="test", http_session=FakeSession(stale, fresh), warm_socket_ttl=1)
+    tts.prewarm()
+    await asyncio.gather(tts._warm, return_exceptions=True)
+    if reason == "voice":
+        tts.update_options(voice_id="next")
+    elif reason == "expiry":
+        await asyncio.sleep(1.1)
+    await _drain(tts, CONN_OPTS)
+    await tts.aclose()
+    assert stale.closed and fresh.closed
+    assert len(stale.sent) == 1
+    if reason == "voice":
+        assert fresh.sent[0]["voice_id"] == "next"
+
+
+async def test_close_cancels_pending_warm_handshake():
+    tts, _, ws = _make_tts([], block_when_empty=True, tts_kwargs={"warm_socket_ttl": 10})
+    tts.prewarm()
+    await asyncio.wait_for(ws.setup_sent.wait(), 1)
+    assert not ws.closed
+    await tts.aclose()
+    assert ws.closed

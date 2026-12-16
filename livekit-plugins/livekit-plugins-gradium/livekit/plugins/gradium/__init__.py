@@ -10,17 +10,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from ._speculative import SpeculativeFlushMode
 from .log import logger
-from .stt import STT, PreflightTrigger, SpeechStream
+from .stt import (
+    STT,
+    PreflightTrigger,
+    SpeechStream,
+    STTJsonConfig,
+    STTKeywords,
+    VADStep,
+)
 from .tts import TTS
+from .user_focus import UserFocus
+from .vad import VAD
 from .version import __version__
 
 __all__ = [
     "PreflightTrigger",
     "STT",
+    "STTJsonConfig",
+    "STTKeywords",
     "SpeechStream",
+    "SpeculativeFlushMode",
     "logger",
     "TTS",
+    "UserFocus",
+    "VAD",
+    "VADStep",
     "__version__",
 ]
 

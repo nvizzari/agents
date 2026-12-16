@@ -124,11 +124,13 @@ class TTS(tts.TTS):
         http_session: aiohttp.ClientSession | None = None,
         word_tokenizer: tokenize.WordTokenizer | None = None,
         log_level: LogLevel | None = None,
+        warm_socket_ttl: float = 0,
     ) -> None:
         """
         Initialize the Gradium TTS.
 
         Args:
+            warm_socket_ttl: Seconds to keep one speculative socket open. Zero disables warm-up.
             api_key (str): Gradium API key, or `GRADIUM_API_KEY` env var.
             model_endpoint (str): Gradium model endpoint, or `GRADIUM_MODEL_ENDPOINT` env var.
             model_name (str): Model name.
@@ -185,6 +187,100 @@ class TTS(tts.TTS):
             log_level=log_level,
         )
         self._session = http_session
+        self._ttl = warm_socket_ttl
+        self._warm: asyncio.Task[aiohttp.ClientWebSocketResponse] | None = None
+        self._expiry: asyncio.TimerHandle | None = None
+        self._closing: set[asyncio.Task[None]] = set()
+        self._closed = False
+
+    async def _open(
+        self, opts: _TTSOptions, timeout: float, *, warm: bool = False
+    ) -> aiohttp.ClientWebSocketResponse:
+        ws = await self._connect_ws(timeout)
+        try:
+            setup_msg: dict[str, Any] = {
+                "type": "setup",
+                "model_name": self._model_name,
+                "output_format": OUTPUT_FORMAT,
+            }
+            if opts.voice is not None:
+                setup_msg["voice"] = opts.voice
+            if opts.voice_id is not None:
+                setup_msg["voice_id"] = opts.voice_id
+            if opts.pronunciation_id is not None:
+                setup_msg["pronunciation_id"] = opts.pronunciation_id
+            if opts.json_config is not None:
+                setup_msg["json_config"] = json.dumps(opts.json_config)
+            if opts.log_level is not None:
+                setup_msg["log_level"] = opts.log_level
+
+            await ws.send_str(json.dumps(setup_msg))
+
+            if warm:
+                while True:
+                    msg = await ws.receive()
+                    if msg.type != aiohttp.WSMsgType.TEXT:
+                        raise APIConnectionError("Gradium closed during warm-up")
+                    data = json.loads(msg.data)
+                    if data["type"] == "ready":
+                        break
+                    if data["type"] != "log":
+                        raise APIConnectionError("Unexpected Gradium warm-up response")
+                    log_server_message(data)
+            return ws
+        except BaseException:
+            await ws.close()
+            raise
+
+    def prewarm(self) -> None:
+        if self._closed or self._ttl <= 0 or self._warm is not None:
+            return
+        loop = asyncio.get_running_loop()
+        self._warm = loop.create_task(
+            self._open(replace(self._opts), DEFAULT_API_CONNECT_OPTIONS.timeout, warm=True)
+        )
+        self._expiry = loop.call_later(self._ttl, self._discard)
+
+    def _take(self) -> asyncio.Task[aiohttp.ClientWebSocketResponse] | None:
+        task, self._warm = self._warm, None
+        if self._expiry:
+            self._expiry.cancel()
+            self._expiry = None
+        return task
+
+    def _discard(self) -> None:
+        task = self._take()
+        if task is None:
+            return
+        task.cancel()
+
+        async def close() -> None:
+            try:
+                ws = await task
+            except (asyncio.CancelledError, Exception):
+                return
+            await ws.close()
+
+        cleanup = asyncio.create_task(close())
+        self._closing.add(cleanup)
+        cleanup.add_done_callback(self._closing.discard)
+
+    async def aclose(self) -> None:
+        self._closed = True
+        self._discard()
+        if self._closing:
+            await asyncio.gather(*self._closing)
+
+    async def _acquire(self, opts: _TTSOptions, timeout: float) -> aiohttp.ClientWebSocketResponse:
+        task = self._take() if opts == self._opts else None
+        if task is not None:
+            try:
+                ws = await asyncio.wait_for(task, timeout)
+                if not ws.closed:
+                    return ws
+            except Exception:
+                logger.debug("Gradium warm-up failed, connecting on demand", exc_info=True)
+        return await self._open(opts, timeout)
 
     @property
     def model(self) -> str:
@@ -224,6 +320,7 @@ class TTS(tts.TTS):
     ) -> None:
         if is_given(voice) and is_given(voice_id):
             raise ValueError("`voice` and `voice_id` are mutually exclusive")
+        self._discard()
         if is_given(voice):
             self._opts.voice = voice
             self._opts.voice_id = None
@@ -236,6 +333,7 @@ class TTS(tts.TTS):
     def stream(
         self, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
     ) -> SynthesizeStream:
+        self.prewarm()
         return SynthesizeStream(tts=self, conn_options=conn_options)
 
     def synthesize(
@@ -277,7 +375,7 @@ class ChunkedStream(tts.ChunkedStream):
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
         # TODO(laurent): once we support the POST requests, we should use it here rather than the websocket API.
         try:
-            async with await self._tts._connect_ws(self._conn_options.timeout) as ws:
+            async with await self._tts._acquire(self._opts, self._conn_options.timeout) as ws:
                 output_emitter.initialize(
                     request_id=utils.shortuuid(),
                     sample_rate=SUPPORTED_SAMPLE_RATE,
@@ -285,22 +383,6 @@ class ChunkedStream(tts.ChunkedStream):
                     mime_type="audio/pcm",
                 )
 
-                setup_msg: dict[str, Any] = {
-                    "type": "setup",
-                    "model_name": self._model_name,
-                    "output_format": OUTPUT_FORMAT,
-                }
-                if self._opts.voice is not None:
-                    setup_msg["voice"] = self._opts.voice
-                if self._opts.voice_id is not None:
-                    setup_msg["voice_id"] = self._opts.voice_id
-                if self._opts.pronunciation_id is not None:
-                    setup_msg["pronunciation_id"] = self._opts.pronunciation_id
-                if self._opts.json_config is not None:
-                    setup_msg["json_config"] = json.dumps(self._opts.json_config)
-                if self._opts.log_level is not None:
-                    setup_msg["log_level"] = self._opts.log_level
-                await ws.send_str(json.dumps(setup_msg))
                 text_msg = {"type": "text", "text": self._input_text}
                 await ws.send_str(json.dumps(text_msg))
                 flush_msg = {"type": "end_of_stream"}
@@ -422,24 +504,6 @@ class SynthesizeStream(tts.SynthesizeStream):
         output_emitter.start_segment(segment_id=segment_id)
 
         async def send_task(ws: aiohttp.ClientWebSocketResponse) -> None:
-            setup_msg: dict[str, Any] = {
-                "type": "setup",
-                "model_name": self._tts._model_name,
-                "output_format": OUTPUT_FORMAT,
-            }
-            if self._opts.voice is not None:
-                setup_msg["voice"] = self._opts.voice
-            if self._opts.voice_id is not None:
-                setup_msg["voice_id"] = self._opts.voice_id
-            if self._opts.pronunciation_id is not None:
-                setup_msg["pronunciation_id"] = self._opts.pronunciation_id
-            if self._opts.json_config is not None:
-                setup_msg["json_config"] = json.dumps(self._opts.json_config)
-            if self._opts.log_level is not None:
-                setup_msg["log_level"] = self._opts.log_level
-
-            await ws.send_str(json.dumps(setup_msg))
-
             async for word in word_stream:
                 text_msg = {"type": "text", "text": f"{word.token} "}
                 self._mark_started()
@@ -488,7 +552,8 @@ class SynthesizeStream(tts.SynthesizeStream):
                             extra={"lk.pii.message_type": type_},
                         )
 
-        async with await self._tts._connect_ws(self._conn_options.timeout) as ws:
+        async with await self._tts._acquire(self._opts, self._conn_options.timeout) as ws:
+            self._tts.prewarm()
             tasks = [
                 asyncio.create_task(send_task(ws)),
                 asyncio.create_task(recv_task(ws)),

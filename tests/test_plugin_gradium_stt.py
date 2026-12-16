@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 from dataclasses import dataclass
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -272,6 +273,190 @@ async def test_setup_asks_for_server_logs_only_when_enabled(ctor, expected):
     assert setup_msg.get("log_level") == expected
 
 
+async def _setup_json_config(*, stream_language: str | None = None, **ctor: Any) -> dict[str, Any]:
+    """The json_config of the setup message a stream of `STT(**ctor)` sends on connect."""
+    from unittest.mock import AsyncMock
+
+    from livekit.plugins.gradium import STT
+
+    ws = AsyncMock()
+    session = MagicMock()
+    session.ws_connect = AsyncMock(return_value=ws)
+    stt = STT(api_key="test-key", http_session=session, **ctor)
+    stream = stt.stream(language=stream_language) if stream_language else stt.stream()
+    try:
+        await stream._connect_ws()
+    finally:
+        await stream.aclose()
+
+    json_config: dict[str, Any] = json.loads(ws.send_str.call_args_list[0].args[0])["json_config"]
+    return json_config
+
+
+async def test_extra_json_config_is_sent_as_the_json_config():
+    """Every model option, documented or newer than the plugin, reaches the server as given,
+    so a new server option needs no plugin release."""
+    extra = {"language": "fr", "delay_in_frames": 12, "some_future_option": [1, 2]}
+    assert await _setup_json_config(extra_json_config=extra) == extra
+
+
+async def test_stream_language_overrides_the_extra_json_config_language():
+    """`stream(language=...)`, the framework-wide way to pick a language per stream, wins
+    over the STT's json_config without a warning: it is not deprecated."""
+    json_config = await _setup_json_config(
+        stream_language="de", extra_json_config={"language": "fr", "temp": 0.2}
+    )
+    assert json_config == {"delay_in_frames": 6, "language": "de", "temp": 0.2}
+
+
+@pytest.mark.parametrize(("stream_language", "expected"), [(None, "fr"), ("de", "de")])
+async def test_target_language_alone_sets_the_output_language(stream_language, expected):
+    """On a translating model `language` and `target_language` both name the output language:
+    with only `target_language` set, the setup must not ask for English through `language`,
+    a per-stream language must override both, and the transcripts report the language the
+    text comes out in."""
+    from livekit.plugins.gradium import STT
+
+    session = _FakeSession()
+    stt = STT(
+        api_key="test-key",
+        http_session=session,
+        model_name="stt-translate",
+        extra_json_config={"target_language": "fr"},
+    )
+    stream = stt.stream(language=stream_language) if stream_language else stt.stream()
+    collector = _EventCollector(stream)
+    try:
+        session.ws.incoming.put_nowait(_text("bonjour", 0.5))
+        session.ws.incoming.put_nowait(_step(0.95))
+        session.ws.incoming.put_nowait(FLUSHED)
+        events = await collector.wait_for(5)
+    finally:
+        await stream.aclose()
+
+    setup = session.ws.sent_of("setup")[0]["json_config"]
+    assert setup == {"delay_in_frames": 6, "language": expected, "target_language": expected}
+    final = next(ev for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT)
+    assert final.alternatives[0].language == expected
+    # the STT's own options are untouched by a stream's override
+    assert stt._opts.json_config == {"target_language": "fr"}
+
+
+def _warned(caplog: pytest.LogCaptureFixture, word: str, parameter: str) -> bool:
+    """Whether a warning whose message contains `word` was logged about `parameter`."""
+    return any(
+        r.levelno == logging.WARNING
+        and word in r.getMessage()
+        and getattr(r, "parameter", None) == parameter
+        for r in caplog.records
+    )
+
+
+_PRECEDENCE_CASES = [
+    ({"language": "de"}, {"language": "fr"}, {"language": "de"}),
+    ({"temperature": 0.3}, {"temp": 0.7}, {"language": "en", "temp": 0.3}),
+    (
+        {"keywords": ["Acme"]},
+        {"keywords": {"words": ["Other"], "boost": 3.0}},
+        {"language": "en", "keywords": {"words": ["Acme"], "boost": 3.0}},
+    ),
+    (
+        {"keyword_boost": 5.0},
+        {"keywords": {"words": ["Acme"], "boost": 3.0}},
+        {"language": "en", "keywords": {"words": ["Acme"], "boost": 5.0}},
+    ),
+]
+
+
+@pytest.mark.parametrize(("param", "extra", "expected"), _PRECEDENCE_CASES)
+async def test_deprecated_parameter_takes_precedence_over_extra_json_config(
+    param, extra, expected, caplog
+):
+    """A deprecated parameter still works and wins over the key it maps to, so code that
+    sets both keeps its old behavior; the conflict and the deprecation are both logged."""
+    with caplog.at_level(logging.WARNING, logger="livekit.plugins.gradium"):
+        json_config = await _setup_json_config(extra_json_config=extra, **param)
+
+    assert json_config == {"delay_in_frames": 6, **expected}
+    (name,) = param
+    assert _warned(caplog, "deprecated", name)
+    assert _warned(caplog, "overrides", name)
+
+
+async def test_agreeing_parameter_and_extra_json_config_log_no_conflict(caplog):
+    """Setting the same value both ways, as during a migration, is not a conflict: only the
+    deprecation is logged."""
+    with caplog.at_level(logging.WARNING, logger="livekit.plugins.gradium"):
+        json_config = await _setup_json_config(
+            language="fr", temperature=0.3, extra_json_config={"language": "fr", "temp": 0.3}
+        )
+
+    assert json_config == {"delay_in_frames": 6, "language": "fr", "temp": 0.3}
+    assert _warned(caplog, "deprecated", "language")
+    assert not _warned(caplog, "overrides", "language")
+    assert not _warned(caplog, "overrides", "temperature")
+
+
+async def test_setup_defaults_to_six_frames_of_delay():
+    assert await _setup_json_config() == {"language": "en", "delay_in_frames": 6}
+
+
+async def test_keyword_conflict_warning_does_not_log_the_keywords(caplog):
+    """Keywords can hold customer names or proprietary terms: the conflict warning names the
+    parameter and the key, never the lists, so they stay out of structured logs."""
+    with caplog.at_level(logging.WARNING, logger="livekit.plugins.gradium"):
+        await _setup_json_config(
+            keywords=["SecretCorp"], extra_json_config={"keywords": {"words": ["HiddenTerm"]}}
+        )
+
+    assert _warned(caplog, "overrides", "keywords")
+    logged = " ".join(repr(vars(r)) for r in caplog.records)
+    assert "SecretCorp" not in logged and "HiddenTerm" not in logged
+
+
+def test_non_serializable_extra_json_config_is_rejected_at_construction():
+    """A value json.dumps rejects, such as a set, fails where it was passed instead of on
+    every stream's connect."""
+    from livekit.plugins.gradium import STT
+
+    with pytest.raises(ValueError, match="JSON serializable"):
+        STT(api_key="test-key", extra_json_config={"keywords": {"words": {"Acme"}}})
+
+
+async def test_socket_is_closed_when_the_setup_send_fails():
+    """The stream only closes a socket `_connect_ws` returns, so a failed setup send must
+    close it there, or each retry leaks a connection."""
+    from unittest.mock import AsyncMock
+
+    from livekit.plugins.gradium import STT
+
+    ws = AsyncMock()
+    ws.send_str.side_effect = ConnectionResetError
+    session = MagicMock()
+    session.ws_connect = AsyncMock(return_value=ws)
+    stream = STT(api_key="test-key", http_session=session).stream()
+    try:
+        with pytest.raises(ConnectionResetError):
+            await stream._connect_ws()
+    finally:
+        await stream.aclose()
+
+    ws.close.assert_awaited_once()
+
+
+async def test_extra_json_config_is_copied_at_construction():
+    """Mutating the caller's dict after construction does not change what later streams
+    send: the options of an STT are fixed once it is built."""
+    from livekit.plugins.gradium import STT
+
+    words = ["Acme"]
+    extra: dict[str, Any] = {"padding_bonus": 0.5, "keywords": {"words": words}}
+    stt = STT(api_key="test-key", extra_json_config=extra)
+    extra["padding_bonus"] = 9.0
+    words.append("Other")
+    assert stt._opts.json_config == {"padding_bonus": 0.5, "keywords": {"words": ["Acme"]}}
+
+
 def test_stt_default_language():
     """STT defaults to English."""
     from livekit.plugins.gradium import STT
@@ -326,7 +511,7 @@ async def test_speech_stream_sends_language_in_json_config():
             return FakeWebSocket()
 
     stt = STT(api_key="test-key")
-    opts = STTOptions(language=LanguageCode("pt"), temperature=0.3)
+    opts = STTOptions(language=LanguageCode("pt"), json_config={"temp": 0.3})
 
     def _fake_create_task(coro, *args, **kwargs):
         coro.close()
@@ -347,7 +532,7 @@ async def test_speech_stream_sends_language_in_json_config():
     await stream._connect_ws()
 
     setup_msg = json.loads(sent_messages[0])
-    assert setup_msg["json_config"] == {"language": "pt", "temp": 0.3}
+    assert setup_msg["json_config"] == {"delay_in_frames": 6, "language": "pt", "temp": 0.3}
 
 
 @pytest.mark.parametrize(
@@ -399,7 +584,7 @@ def test_keywords_are_copied_from_the_caller():
     stt = STT(api_key="test-key", keywords=terms)
     terms.clear()
 
-    assert stt._opts.keywords == ["Acme"]
+    assert stt._opts.json_config["keywords"] == {"words": ["Acme"]}
 
 
 class _FakeMessage:
@@ -1278,3 +1463,340 @@ async def test_manual_flush_without_speech_answers_with_an_empty_final():
         assert events[0].alternatives[0].text == ""
     finally:
         await stream.aclose()
+
+
+async def test_backchannel_acknowledges_manual_flush_and_resets():
+    async with _open_stream(backchannel_filter=lambda text: text == "yeah") as (
+        ws,
+        stream,
+        collector,
+    ):
+        ws.incoming.put_nowait(_text("yeah"))
+        stream.flush()
+        await collector.drain(ws)
+        ws.incoming.put_nowait(FLUSHED)
+        events = await collector.wait_for(3)
+        assert [event.type for event in events] == [
+            SpeechEventType.START_OF_SPEECH,
+            SpeechEventType.FINAL_TRANSCRIPT,
+            SpeechEventType.END_OF_SPEECH,
+        ]
+        assert _final_texts(events) == [""]
+        ws.incoming.put_nowait(_text("stop"))
+        ws.incoming.put_nowait(_step(0.99))
+        await collector.drain(ws)
+        ws.incoming.put_nowait({"type": "flushed", "flush_id": 2})
+        assert _final_texts(await collector.wait_for(8)) == ["", "stop"]
+
+
+async def test_backchannel_prefix_is_restored_when_the_caller_continues():
+    async with _open_stream(backchannel_filter=lambda text: text == "yeah") as (ws, _, collector):
+        ws.incoming.put_nowait(_text("yeah", 0.1))
+        ws.incoming.put_nowait(_step(0.99))
+        await collector.drain(ws)
+        assert _preflights(collector.events) == []
+        ws.incoming.put_nowait(_text("but", 0.4))
+        ws.incoming.put_nowait(_text("wait", 0.7))
+        ws.incoming.put_nowait(FLUSHED)
+        events = await collector.wait_for(5)
+        interim = [
+            ev.alternatives[0] for ev in events if ev.type == SpeechEventType.INTERIM_TRANSCRIPT
+        ]
+        assert [item.text for item in interim] == ["yeah but", "wait"]
+        assert interim[0].start_time == pytest.approx(0.1)
+        assert _final_texts(events) == ["yeah but wait"]
+
+
+async def test_acknowledgement_is_an_answer_if_playback_has_ended():
+    playing = True
+    async with _open_stream(backchannel_filter=lambda text: playing and text == "yeah") as (
+        ws,
+        _,
+        collector,
+    ):
+        ws.incoming.put_nowait(_text("yeah"))
+        ws.incoming.put_nowait(_step(0.99))
+        await collector.drain(ws)
+        assert len(collector.events) == 1
+        playing = False
+        ws.incoming.put_nowait(FLUSHED)
+        assert _final_texts(await collector.wait_for(3)) == ["yeah"]
+
+
+async def test_backchannel_filter_exception_keeps_speech():
+    def broken_filter(text: str) -> bool:
+        raise RuntimeError("unavailable")
+
+    async with _open_stream(backchannel_filter=broken_filter) as (ws, _, collector):
+        ws.incoming.put_nowait(_text("stop"))
+        ws.incoming.put_nowait(_step(0.99))
+        await collector.drain(ws)
+        ws.incoming.put_nowait(FLUSHED)
+        assert _final_texts(await collector.wait_for(5)) == ["stop"]
+
+
+async def test_vad_steps_are_available_before_words_without_triggering_a_flush():
+    from livekit.plugins.gradium import STT, VADStep
+
+    session = _FakeSession()
+    client = STT(api_key="test-key", http_session=session, vad_bucket=None)
+    steps: list[VADStep] = []
+    client.on("vad_step", steps.append)
+    stream = client.stream()
+    try:
+        collector = _EventCollector(stream)
+        ws = session.ws
+        ws.incoming.put_nowait(_vad_step(0, SILENT))
+        ws.incoming.put_nowait(_vad_step(1, (0.8, 0.6, 0.5, 0.2)))
+        ws.incoming.put_nowait(_text("hello"))
+        ws.incoming.put_nowait(_vad_step(2, SILENT))
+        await collector.drain(ws)
+        assert [step.step_index for step in steps] == [1, 2]
+        assert steps[0].stream is stream
+        assert steps[0].audio_duration == pytest.approx(0.08)
+        assert steps[0].inactivity == {0.5: 0.8, 1.0: 0.6, 2.0: 0.5, 3.0: 0.2}
+        assert not _final_texts(collector.events)
+        assert not any(m["type"] == "flush" for m in ws.sent)
+    finally:
+        await stream.aclose()
+
+
+async def test_vad_step_listener_failure_does_not_skip_builtin_endpointing():
+    async with _open_stream() as (ws, stream, collector):
+
+        def broken(step):
+            raise TypeError("listener failed")
+
+        stream._stt.on("vad_step", broken)
+        ws.incoming.put_nowait(_text("hello"))
+        ws.incoming.put_nowait(_vad_step(1, SILENT))
+        await collector.drain(ws)
+        ws.incoming.put_nowait(FLUSHED)
+        assert _final_texts(await collector.wait_for(5)) == ["hello"]
+
+
+def _spec_audio(stream, *, voice_ms=100, quiet_ms=300, rate=16000, chunk_ms=10):
+    """Split the detector windows over several microphone packets."""
+    for duration, sample in ((voice_ms, b"\x00\x08"), (quiet_ms, b"\x00\x00")):
+        size = rate * chunk_ms // 1000
+        for _ in range(duration // chunk_ms):
+            stream.push_frame(rtc.AudioFrame(sample * size, rate, 1, size))
+
+
+def test_speculative_mode_validation_and_config_isolation():
+    from livekit.plugins.gradium import STT
+
+    with pytest.raises(ValueError, match="speculative_flush"):
+        STT(api_key="test-key", speculative_flush="typo")
+    config = {"language": "de"}
+    padded = STT(api_key="test-key", speculative_flush="padded_gated", extra_json_config=config)
+    assert padded._opts.json_config["additional_flush_frames"] == 4
+    assert config == {"language": "de"}
+    for mode in (None, "learned"):
+        assert (
+            "additional_flush_frames"
+            not in STT(api_key="test-key", speculative_flush=mode)._opts.json_config
+        )
+    explicit = STT(
+        api_key="test-key",
+        speculative_flush="padded_gated",
+        extra_json_config={"additional_flush_frames": 2},
+    )
+    assert explicit._opts.json_config["additional_flush_frames"] == 2
+
+
+@pytest.mark.parametrize("confirm_first", [False, True])
+async def test_padded_preview_waits_for_livekit_and_rearms_across_turns(confirm_first):
+    async with _open_stream(speculative_flush="padded_gated") as (ws, stream, collector):
+        for turn, word in enumerate(("first", "second"), 1):
+            _spec_audio(stream, quiet_ms=280)
+            ws.incoming.put_nowait(_text(word))
+            ws.incoming.put_nowait(_vad_step(turn, SILENT))
+            await collector.drain(ws)
+            assert len(ws.sent_of("flush")) == turn - 1
+            _spec_audio(stream, voice_ms=0, quiet_ms=20)
+            flush = (await ws.wait_sent("flush", turn))[-1]
+            if confirm_first:
+                stream.flush()
+            ws.incoming.put_nowait({"type": "flushed", "flush_id": flush["flush_id"]})
+            await collector.drain(ws)
+            if not confirm_first:
+                assert _preflights(collector.events) == ([] if turn == 1 else ["first"])
+                stream.flush()
+            assert len(_final_texts(collector.events)) == turn - 1
+            await asyncio.sleep(0.1)
+            assert _final_texts(collector.events) == ["first", "second"][:turn]
+            assert len(ws.sent_of("flush")) == turn
+        assert _preflights(collector.events) == ["first", "second"]
+        assert ws.sent_of("setup")[0]["json_config"]["additional_flush_frames"] == 4
+
+
+async def test_padded_guard_keeps_listening_when_the_pause_looks_short():
+    async with _open_stream(speculative_flush="padded_gated") as (ws, stream, collector):
+        _spec_audio(stream)
+        await ws.wait_sent("flush")
+        ws.incoming.put_nowait(_text("book"))
+        ws.incoming.put_nowait(_vad_step(1, (0.9, 0.6, 0.3, 0.1)))
+        ws.incoming.put_nowait(FLUSHED)
+        await collector.drain(ws)
+        stream.flush()
+        await asyncio.sleep(0.2)
+        assert _preflights(collector.events) == ["book"]
+        assert not _final_texts(collector.events)
+        _spec_audio(stream, voice_ms=40, quiet_ms=0)
+        flush = (await ws.wait_sent("flush", 2))[-1]
+        await asyncio.sleep(0.5)
+        assert not _final_texts(collector.events)
+        ws.incoming.put_nowait(_text("tomorrow"))
+        ws.incoming.put_nowait({"type": "flushed", "flush_id": flush["flush_id"]})
+        await collector.drain(ws)
+        assert _final_texts(collector.events) == ["book tomorrow"]
+
+
+async def test_weak_horizons_do_not_hold_a_final_forever():
+    async with _open_stream(speculative_flush="padded_gated", preflight_trigger=None) as (
+        ws,
+        stream,
+        collector,
+    ):
+        _spec_audio(stream, rate=48000, chunk_ms=20)
+        await ws.wait_sent("flush")
+        ws.incoming.put_nowait(_text("done"))
+        stream.flush()
+        ws.incoming.put_nowait(FLUSHED)
+        await asyncio.sleep(0.55)
+        assert not _preflights(collector.events)
+        assert _final_texts(collector.events) == ["done"]
+        assert len(ws.sent_of("flush")) == 1
+
+
+async def test_learned_preview_requires_five_contiguous_steps_and_preserves_late_words():
+    async with _open_stream(speculative_flush="learned") as (ws, stream, collector):
+        _spec_audio(stream, chunk_ms=20)
+        ws.incoming.put_nowait(_text("not"))
+        for index in (1, 2, 4, 5, 6, 7):
+            ws.incoming.put_nowait(_vad_step(index, (0.1, 0.07, 0.03, 0.01)))
+        await collector.drain(ws)
+        assert not ws.sent_of("flush")
+        ws.incoming.put_nowait(_vad_step(8, SILENT))
+        await ws.wait_sent("flush")
+        ws.incoming.put_nowait(FLUSHED)
+        await collector.drain(ws)
+        assert _preflights(collector.events) == ["not"]
+        assert not _final_texts(collector.events)
+        stream.flush()
+        ws.incoming.put_nowait(_text("today"))
+        latest = (await ws.wait_sent("flush", 2))[-1]
+        ws.incoming.put_nowait(FLUSHED)
+        await collector.drain(ws)
+        assert not _final_texts(collector.events)
+        ws.incoming.put_nowait({"type": "flushed", "flush_id": latest["flush_id"]})
+        await collector.drain(ws)
+        assert _final_texts(collector.events) == ["not today"]
+
+
+@pytest.mark.parametrize("reply", ["empty", "wrong_id", "missing"])
+async def test_unusable_speculation_retries_an_ordinary_flush(reply):
+    async with _open_stream(speculative_flush="padded_gated") as (ws, stream, collector):
+        _spec_audio(stream)
+        await ws.wait_sent("flush")
+        stream.flush()
+        if reply == "empty":
+            ws.incoming.put_nowait(FLUSHED)
+        if reply == "wrong_id":
+            ws.incoming.put_nowait({"type": "flushed", "flush_id": 999})
+        latest = (await ws.wait_sent("flush", 2))[-1]
+        ws.incoming.put_nowait(_text("hello"))
+        ws.incoming.put_nowait(FLUSHED)
+        await collector.drain(ws)
+        assert not _final_texts(collector.events)
+        ws.incoming.put_nowait({"type": "flushed", "flush_id": latest["flush_id"]})
+        await collector.drain(ws)
+        assert _final_texts(collector.events) == ["hello"]
+
+
+async def test_speculation_preserves_withheld_prefix_and_never_previews_acknowledgement():
+    async with _open_stream(
+        speculative_flush="padded_gated", backchannel_filter=lambda s: s == "ok"
+    ) as (ws, stream, collector):
+        _spec_audio(stream)
+        await ws.wait_sent("flush")
+        ws.incoming.put_nowait(_text("ok"))
+        ws.incoming.put_nowait(FLUSHED)
+        await collector.drain(ws)
+        stream.flush()
+        ws.incoming.put_nowait(_text("stop"))
+        latest = (await ws.wait_sent("flush", 2))[-1]
+        ws.incoming.put_nowait({"type": "flushed", "flush_id": latest["flush_id"]})
+        await collector.drain(ws)
+        assert not _preflights(collector.events)
+        assert _final_texts(collector.events) == ["ok stop"]
+
+
+async def test_speculative_callback_cannot_outlive_a_closed_stream():
+    async with _open_stream(speculative_flush="padded_gated") as (ws, stream, collector):
+        _spec_audio(stream)
+        await ws.wait_sent("flush")
+        stream.flush()
+    await asyncio.sleep(1)
+    assert not _final_texts(collector.events)
+    assert len(ws.sent_of("flush")) == 1
+
+
+async def test_speculative_flush_id_is_not_reused_after_reconnect():
+    async with _open_stream(speculative_flush="padded_gated") as (ws, stream, collector):
+        _spec_audio(stream)
+        await ws.wait_sent("flush")
+        ws.incoming.put_nowait(_text("old"))
+        ws.incoming.put_nowait(FLUSHED)
+        await collector.drain(ws)
+        stream.update_options(buffer_size_seconds=0.1)
+        await ws.wait_sent("setup", 2)
+        _spec_audio(stream)
+        second = (await ws.wait_sent("flush", 2))[-1]
+        assert second["flush_id"] > 1
+        ws.incoming.put_nowait(_text("new"))
+        stream.flush()
+        ws.incoming.put_nowait(FLUSHED)
+        await collector.drain(ws)
+        assert not _preflights(collector.events)
+        assert not _final_texts(collector.events)
+        ws.incoming.put_nowait(_vad_step(1, SILENT))
+        ws.incoming.put_nowait({"type": "flushed", "flush_id": second["flush_id"]})
+        await asyncio.sleep(0.2)
+        assert _final_texts(collector.events) == ["new"]
+
+
+async def test_drain_cannot_reuse_a_preview_instead_of_flushing_the_tail():
+    async with _open_stream(speculative_flush="padded_gated") as (ws, stream, collector):
+        _spec_audio(stream)
+        await ws.wait_sent("flush")
+        ws.incoming.put_nowait(_text("all"))
+        ws.incoming.put_nowait(FLUSHED)
+        await collector.drain(ws)
+        stream.end_input()
+        await ws.wait_sent("end_of_stream")
+        final = ws.sent_of("flush")[-1]
+        assert final["flush_id"] != 1
+        ws.incoming.put_nowait(_text("done"))
+        ws.incoming.put_nowait({"type": "flushed", "flush_id": final["flush_id"]})
+        ws.incoming.put_nowait(EOS)
+        await collector.drain(ws)
+        assert _final_texts(collector.events) == ["all done"]
+
+
+async def test_padded_guard_releases_as_soon_as_sustained_silence_is_likely():
+    async with _open_stream(speculative_flush="padded_gated") as (ws, stream, collector):
+        _spec_audio(stream)
+        await ws.wait_sent("flush")
+        ws.incoming.put_nowait(_text("hello"))
+        ws.incoming.put_nowait(FLUSHED)
+        stream.flush()
+        await asyncio.sleep(0.15)
+        assert not _final_texts(collector.events)
+        ws.incoming.put_nowait(_vad_step(1, SILENT))
+        await collector.drain(ws)
+        assert _final_texts(collector.events) == ["hello"]
+        await asyncio.sleep(0.5)
+        assert _final_texts(collector.events) == ["hello"]
+        assert len(ws.sent_of("flush")) == 1

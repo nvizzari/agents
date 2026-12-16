@@ -18,15 +18,18 @@ from __future__ import annotations
 import asyncio
 import base64
 import collections
+import copy
 import dataclasses
 import json
 import os
 import weakref
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal, TypeAlias, get_args
+from typing import Any, Literal, TypeAlias, TypedDict, get_args
 
 import aiohttp
 
+from livekit import rtc
 from livekit.agents import (
     DEFAULT_API_CONNECT_OPTIONS,
     APIConnectionError,
@@ -39,6 +42,7 @@ from livekit.agents import (
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import AudioBuffer, is_given
 
+from ._speculative import Speculation, SpeculativeFlushMode
 from .api import ws_headers
 from .log import log_server_message, logger
 from .models import LogLevel
@@ -71,13 +75,57 @@ def _api_error(msg_data: dict[str, Any]) -> APIStatusError:
     )
 
 
+class STTKeywords(TypedDict, total=False):
+    """The `keywords` option of `STTJsonConfig`."""
+
+    # Terms to favor in the transcript. Matching is token by token, case and accent
+    # sensitive: split multi-word names and list each variant. Up to 500 words.
+    words: list[str]
+    # How strongly to favor them, from -6 to 6, in log-probability space; 3 is the
+    # recommended value, and a negative one de-boosts the words.
+    boost: float
+
+
+class STTJsonConfig(TypedDict, total=False):
+    """The model options of the setup message's `json_config` documented by Gradium.
+
+    The server may accept more: `extra_json_config` also takes a plain dict, so a key newer
+    than this plugin passes without a type change. A PEP 728 `extra_items=Any` TypedDict
+    would express both in one type, but mypy doesn't support it yet.
+    """
+
+    # Language of the audio, or "any" to detect it; on the translating models, the output
+    # language. The plugin always sends one, as the server rejects a setup without it:
+    # `target_language` when only that is set, else "en". `STT.stream(language=...)`
+    # overrides it for one stream. The transcripts report it as their language.
+    language: str
+    # Output language of the translating models, an alias of `language` for them; ignored by
+    # the others. `STT.stream(language=...)` overrides it too when it is set.
+    target_language: str
+    # Sampling temperature, from 0.0 (greedy) to 1.5.
+    temp: float
+    # From -4.0 to 4.0: negative emits text sooner, positive later.
+    padding_bonus: float
+    # Frames of audio, 80 ms each, the model waits for before emitting text: a higher delay
+    # gives a more accurate transcript, but words arrive later and the flush at the end of
+    # a turn has more to return. The range depends on the model; the server default is 10.
+    delay_in_frames: int
+    # Extra silent frames decoded before acknowledging a flush. More frames can
+    # complete a trailing word but make the server take longer to answer.
+    additional_flush_frames: int
+    keywords: STTKeywords
+
+
 @dataclass
 class STTOptions:
     sample_rate: int = SUPPORTED_SAMPLE_RATE
     buffer_size_seconds: float = 0.08
     encoding: str = "pcm_s16le"
-    temperature: float | None = None
+    # Sent as the `language` key of json_config. Kept apart from `json_config` because
+    # `STT.stream(language=...)` overrides it and the transcripts report it.
     language: LanguageCode = LanguageCode("en")
+    # Every other key of the setup's json_config.
+    json_config: dict[str, Any] = dataclasses.field(default_factory=dict)
     vad_threshold: float = 0.9
     vad_bucket: int | None = 2
     # Positive VAD steps (80 ms each) since the trip, or since the last new word, that the
@@ -89,10 +137,9 @@ class STTOptions:
     # When to preview the words of the turn as a PREFLIGHT_TRANSCRIPT so the session can
     # start generating before the turn is finalized; None disables the preview.
     preflight_trigger: PreflightTrigger | None = "vad_trip"
-    # Words or phrases to favor in the transcript, such as product names or jargon.
-    keywords: list[str] | None = None
-    # How strongly to favor the keywords, the server defaults to 2.0.
-    keyword_boost: float | None = None
+    # Prepare a transcript early, leaving the final turn decision to LiveKit.
+    speculative_flush: SpeculativeFlushMode | None = None
+    backchannel_filter: Callable[[str], bool] | None = None
     # Lowest level of the server's log messages to receive; None asks for none.
     log_level: LogLevel | None = None
 
@@ -101,7 +148,106 @@ class STTOptions:
 _STOP_WRITE_GRACE = 0.1
 
 
-class STT(stt.STT):
+def _merge_json_config(
+    extra_json_config: STTJsonConfig | dict[str, Any] | None,
+    *,
+    language: NotGivenOr[str],
+    temperature: float | None,
+    keywords: list[str] | None,
+    keyword_boost: float | None,
+) -> tuple[LanguageCode, dict[str, Any]]:
+    """Merge the deprecated option parameters into `extra_json_config`.
+
+    A parameter that is set wins over the key it maps to, with a warning when the two
+    disagree. Returns the language and the rest of the json_config, a deep copy, so later
+    changes to the caller's objects don't reach new streams.
+    """
+    config: dict[str, Any] = copy.deepcopy(dict(extra_json_config or {}))
+
+    def _deprecated(param: str, key: str) -> None:
+        logger.warning(
+            "deprecated Gradium STT parameter, set it in extra_json_config instead",
+            extra={"parameter": param, "json_config_key": key},
+        )
+
+    def _conflict(param: str, path: str) -> None:
+        # no values: keyword lists can hold customer names or proprietary terms
+        logger.warning(
+            "Gradium STT parameter overrides extra_json_config",
+            extra={"parameter": param, "json_config_key": path},
+        )
+
+    def _override(target: dict[str, Any], key: str, value: Any, param: str, path: str) -> None:
+        if key in target and target[key] != value:
+            _conflict(param, path)
+        target[key] = value
+
+    # the language always goes through LanguageCode, as the transcripts report it
+    extra_language = config.pop("language", None)
+    if is_given(language):
+        _deprecated("language", "language")
+        resolved = LanguageCode(language)
+        if extra_language is not None and LanguageCode(extra_language) != resolved:
+            _conflict("language", "language")
+    elif extra_language is not None:
+        resolved = LanguageCode(extra_language)
+    else:
+        # On a translating model `language` and `target_language` are aliases for the output
+        # language: with only the latter set, the "en" default would ask for two different
+        # outputs and the transcripts would report English. Other models ignore
+        # `target_language`, so it only replaces a default that was a guess anyway.
+        resolved = LanguageCode(config.get("target_language") or "en")
+
+    if temperature is not None:
+        _deprecated("temperature", "temp")
+        _override(config, "temp", temperature, "temperature", "temp")
+
+    if keywords is not None or keyword_boost is not None:
+        extra_keywords = config.get("keywords")
+        kw: dict[str, Any] = dict(extra_keywords) if isinstance(extra_keywords, dict) else {}
+        if keywords is not None:
+            _deprecated("keywords", "keywords")
+            _override(kw, "words", list(keywords), "keywords", "keywords.words")
+        if keyword_boost is not None:
+            _deprecated("keyword_boost", "keywords")
+            _override(kw, "boost", keyword_boost, "keyword_boost", "keywords.boost")
+        # as before the deprecation, no words sends no keywords, the boost alone is moot
+        if kw.get("words"):
+            config["keywords"] = kw
+        else:
+            config.pop("keywords", None)
+
+    # fail here, where the bad value was passed, rather than on every stream's connect
+    try:
+        json.dumps(config)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"extra_json_config is not JSON serializable: {e}") from e
+
+    return resolved, config
+
+
+@dataclass(frozen=True)
+class VADStep:
+    """One Gradium inactivity estimate for audio received on a single stream.
+
+    Attributes:
+        stream: Stream that supplied the audio. Keep independent histories when
+            more than one stream uses the same STT instance.
+        step_index: Index of this audio frame on the current WebSocket connection.
+            A reconnect restarts the count.
+        audio_duration: Seconds of caller audio processed on this connection.
+            This excludes the silence the server inserts to flush the decoder.
+        inactivity: Probability of inactivity at each prediction horizon in seconds.
+            Use the horizon as the key because different models can report different horizons.
+    """
+
+    stream: SpeechStream
+    step_index: int
+    audio_duration: float
+    inactivity: dict[float, float]
+
+
+class STT(stt.STT[Literal["vad_step"]]):
     def __init__(
         self,
         *,
@@ -118,11 +264,14 @@ class STT(stt.STT):
         vad_flush: NotGivenOr[bool] = NOT_GIVEN,
         vad_start_threshold: float | None = None,
         preflight_trigger: PreflightTrigger | None = "vad_trip",
+        speculative_flush: SpeculativeFlushMode | None = None,
+        backchannel_filter: Callable[[str], bool] | None = None,
         temperature: float | None = None,
-        language: str = "en",
+        language: NotGivenOr[str] = NOT_GIVEN,
         keywords: list[str] | None = None,
         keyword_boost: float | None = None,
         log_level: LogLevel | None = None,
+        extra_json_config: STTJsonConfig | dict[str, Any] | None = None,
     ):
         """
         Create a Gradium STT.
@@ -146,16 +295,57 @@ class STT(stt.STT):
                 the LLM request from the preview and only restarts it if the final
                 transcript differs: a turn where words were still held by the model delay at
                 the trip costs one cancelled request.
+            speculative_flush: Prepare a transcript before LiveKit asks for a final.
+                Use with a local VAD and LiveKit endpointing that calls stream.flush().
+                "padded_gated" flushes after 300 ms of quiet, adds four decoder
+                frames by default and waits for LiveKit before releasing a draft.
+                It allows extra time to resume speaking when Gradium predicts a
+                short pause. "learned" combines recent volume and five Gradium
+                inactivity estimates and can release a draft before LiveKit asks.
+                Both modes replace automatic Gradium turn endings. Resumed speech
+                or new words invalidate an early result. Set preflight_trigger=None
+                to suppress draft generation. None keeps ordinary STT behavior.
+            backchannel_filter: Optional callback that receives the words heard so far.
+                Return True to withhold a short acknowledgement while the agent speaks.
+                If more words change the decision, the next interim transcript includes
+                the withheld words. If the callback still returns True at the end of the
+                segment, the final transcript is empty. This acknowledges any pending flush.
+                Check whether the agent is speaking in the callback so that short answers
+                between turns still reach the agent. Set the session's interruption
+                min_words to 1 to prevent VAD alone from pausing playback.
             log_level: Opt in to the server's log messages, such as a warning about an
                 unknown or deprecated setup option: the lowest level to receive ("debug",
                 "info", "warning" or "error"). They are written to the
                 `livekit.plugins.gradium` logger at their own level. Off by default.
+            extra_json_config: The model options of the setup message's `json_config`,
+                such as `{"language": "fr", "delay_in_frames": 16}`. `STTJsonConfig`
+                documents the known keys; any other key is sent as given, for options
+                newer than this plugin. The server validates the keys it knows and ignores
+                the others, so check the spelling. `delay_in_frames` defaults to 6.
+                `language` defaults to
+                `target_language` when that is set, as the two name the output language of
+                the translating models, else to "en". Raises
+                `ValueError` if the config is not JSON serializable.
+            temperature: Deprecated, use `extra_json_config={"temp": ...}`.
+            language: Deprecated, use `extra_json_config={"language": ...}`, or
+                `stream(language=...)` for a single stream.
+            keywords: Deprecated, use `extra_json_config={"keywords": {"words": [...]}}`.
+            keyword_boost: Deprecated, use
+                `extra_json_config={"keywords": {"words": [...], "boost": ...}}`.
+
+            A deprecated parameter that is set takes precedence over the key it maps to in
+            `extra_json_config`, with a warning when the two disagree.
         """
         if preflight_trigger is not None and preflight_trigger not in get_args(PreflightTrigger):
             raise ValueError(
                 f"unknown preflight_trigger {preflight_trigger!r}, "
                 f"expected one of {get_args(PreflightTrigger)} or None"
             )
+
+        if speculative_flush is not None and speculative_flush not in get_args(
+            SpeculativeFlushMode
+        ):
+            raise ValueError("speculative_flush must be 'padded_gated', 'learned' or None")
 
         if vad_confirm_steps < 0:
             raise ValueError(f"vad_confirm_steps must be >= 0, got {vad_confirm_steps}")
@@ -196,6 +386,17 @@ class STT(stt.STT):
         self._model_endpoint = model_endpoint
         self._model_name = model_name
 
+        resolved_language, json_config = _merge_json_config(
+            extra_json_config,
+            language=language,
+            temperature=temperature,
+            keywords=keywords,
+            keyword_boost=keyword_boost,
+        )
+
+        if speculative_flush == "padded_gated":
+            json_config.setdefault("additional_flush_frames", 4)
+
         self._opts = STTOptions(
             sample_rate=sample_rate,
             buffer_size_seconds=buffer_size_seconds,
@@ -204,10 +405,10 @@ class STT(stt.STT):
             vad_confirm_steps=vad_confirm_steps,
             vad_start_threshold=vad_start_threshold,
             preflight_trigger=preflight_trigger,
-            temperature=temperature,
-            language=LanguageCode(language),
-            keywords=list(keywords) if keywords is not None else None,
-            keyword_boost=keyword_boost,
+            speculative_flush=speculative_flush,
+            backchannel_filter=backchannel_filter,
+            language=resolved_language,
+            json_config=json_config,
             log_level=log_level,
         )
 
@@ -249,6 +450,13 @@ class STT(stt.STT):
         config = dataclasses.replace(self._opts)
         if is_given(language):
             config.language = LanguageCode(language)
+            if "target_language" in config.json_config:
+                # an alias of `language` on the translating models: overriding only one would
+                # ask for two output languages; the other models ignore it
+                config.json_config = {
+                    **config.json_config,
+                    "target_language": config.language.language,
+                }
         stream = SpeechStream(
             stt=self,
             conn_options=conn_options,
@@ -310,10 +518,47 @@ class SpeechStream(stt.SpeechStream):
         # ids of the caller flushes still in the input channel, not yet sent to the server
         self._queued_manual_flushes: collections.deque[int] = collections.deque()
 
+        self._speculation = (
+            Speculation(opts.speculative_flush, start=self._start_preview, fallback=self._flush_now)
+            if opts.speculative_flush is not None
+            else None
+        )
+
+    def _start_preview(self) -> int:
+        self._flush_count += 1
+        self._input_ch.send_nowait(self._VADFlush(self._flush_count))
+        return self._flush_count
+
+    def push_frame(self, frame: rtc.AudioFrame) -> None:
+        super().push_frame(frame)
+        if self._speculation is not None:
+            self._speculation.audio(frame)
+
     def flush(self) -> None:
+        if self._speculation is not None:
+            self._check_input_not_ended()
+            self._check_not_closed()
+            if self._speculation.confirm():
+                return
+        self._flush_now()
+
+    def _flush_now(self) -> None:
+        if self._speculation is not None:
+            self._speculation.reset()
         super().flush()
         self._flush_count += 1
         self._queued_manual_flushes.append(self._flush_count)
+
+    def end_input(self) -> None:
+        # Drain everything, including any resampler tail, on a real final flush.
+        if self._speculation is not None:
+            self._speculation.invalidate()
+        super().end_input()
+
+    async def aclose(self) -> None:
+        if self._speculation is not None:
+            self._speculation.reset()
+        await super().aclose()
 
     def update_options(
         self,
@@ -331,6 +576,7 @@ class SpeechStream(stt.SpeechStream):
         when something went wrong.
         """
 
+        speculation = self._speculation
         drain_started = asyncio.Event()
         # whether this connection produced words; a failed end_of_stream then ends with them
         words_received = False
@@ -351,6 +597,9 @@ class SpeechStream(stt.SpeechStream):
             async for data in self._input_ch:
                 flush_id: int | None = None
                 if isinstance(data, self._VADFlush):
+                    if speculation is not None and speculation.flush_id != data.flush_id:
+                        # Speech resumed while the marker was queued, or the socket changed.
+                        continue
                     # the flush covers the audio sent so far, so push the partial frame
                     # still buffered first
                     frames = audio_bstream.flush()
@@ -404,6 +653,18 @@ class SpeechStream(stt.SpeechStream):
         async def recv_task(ws: aiohttp.ClientWebSocketResponse) -> None:
             nonlocal words_received
             buffered_text: list[str] = []
+            withheld_start: float | None = None
+
+            def _withhold(text: str) -> bool:
+                predicate = self._opts.backchannel_filter
+                if not text or predicate is None:
+                    return False
+                try:
+                    return predicate(text)
+                except Exception:
+                    logger.warning("Gradium backchannel filter failed, keeping the transcript")
+                    return False
+
             speech_end = 0.0
             speaking = False
             # id of the flush whose `flushed` reply ends the current turn
@@ -429,7 +690,7 @@ class SpeechStream(stt.SpeechStream):
 
             def _finalize() -> None:
                 nonlocal speaking, pending_flush, flush_deadline, buffered_text, speech_end
-                nonlocal flush_replied, confirmed_steps, preflight_text
+                nonlocal flush_replied, confirmed_steps, preflight_text, withheld_start
                 if not speaking:
                     return
                 speaking = False
@@ -438,11 +699,15 @@ class SpeechStream(stt.SpeechStream):
                 flush_replied = False
                 confirmed_steps = 0
                 preflight_text = ""
+                text = " ".join(buffered_text)
+                if withheld_start is not None and _withhold(text):
+                    text = ""
+                withheld_start = None
                 event = stt.SpeechEvent(
                     type=stt.SpeechEventType.FINAL_TRANSCRIPT,
                     alternatives=[
                         stt.SpeechData(
-                            text=" ".join(buffered_text),
+                            text=text,
                             language=self._opts.language,
                             end_time=_end_time(),
                         )
@@ -482,8 +747,10 @@ class SpeechStream(stt.SpeechStream):
 
             def _send_preflight() -> None:
                 nonlocal preflight_text
+                if self._opts.preflight_trigger is None:
+                    return
                 text = " ".join(buffered_text)
-                if not text or text == preflight_text:
+                if not text or text == preflight_text or withheld_start is not None:
                     return
                 preflight_text = text
                 self._event_ch.send_nowait(
@@ -578,6 +845,8 @@ class SpeechStream(stt.SpeechStream):
 
                 try:
                     if type_ == "text":
+                        if speculation is not None:
+                            speculation.word()
                         words_received = True
                         speech_end = 0.0
                         if flush_replied:
@@ -593,19 +862,51 @@ class SpeechStream(stt.SpeechStream):
                             start_event = stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH)
                             self._event_ch.send_nowait(start_event)
                         buffered_text.append(data["text"])
+                        text = data["text"]
+                        start = data["start_s"]
+                        # Never retract a word already delivered to the session. Once
+                        # a segment has passed the filter, stream its remaining words.
+                        if self._opts.backchannel_filter is not None and (
+                            len(buffered_text) == 1 or withheld_start is not None
+                        ):
+                            text = " ".join(buffered_text)
+                            if withheld_start is not None:
+                                start = withheld_start
+                            if _withhold(text):
+                                withheld_start = start
+                                self._mark_provider_progress()
+                                continue
+                            withheld_start = None
                         event = stt.SpeechEvent(
                             type=stt.SpeechEventType.INTERIM_TRANSCRIPT,
                             alternatives=[
                                 stt.SpeechData(
-                                    text=data["text"],
+                                    text=text,
                                     language=self._opts.language,
-                                    start_time=data["start_s"] + self.start_time_offset,
+                                    start_time=start + self.start_time_offset,
                                 )
                             ],
                         )
                         self._event_ch.send_nowait(event)
 
                     elif type_ == "step":
+                        # A detector may need the history before the first word.
+                        # Skip the server's initial estimates over padding.
+                        if data.get("total_duration_s", 0.0) > 0 and data.get("vad"):
+                            try:
+                                step = VADStep(
+                                    stream=self,
+                                    step_index=data.get("step_idx", 0),
+                                    audio_duration=data["total_duration_s"],
+                                    inactivity={
+                                        h["horizon_s"]: h["inactivity_prob"] for h in data["vad"]
+                                    },
+                                )
+                                if speculation is not None:
+                                    speculation.step(step.step_index, step.inactivity)
+                                self._stt.emit("vad_step", step)
+                            except Exception:
+                                logger.exception("Failed to deliver Gradium VAD step")
                         if not speaking:
                             start_threshold = self._opts.vad_start_threshold
                             vad_bucket = self._opts.vad_bucket
@@ -621,6 +922,10 @@ class SpeechStream(stt.SpeechStream):
                                 self._event_ch.send_nowait(
                                     stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH)
                                 )
+                            self._mark_provider_progress()
+                            continue
+                        if speculation is not None:
+                            # LiveKit owns the final boundary in both speculative modes.
                             self._mark_provider_progress()
                             continue
                         # A trip ends the turn: flush, and the `flushed` reply finalizes
@@ -655,7 +960,18 @@ class SpeechStream(stt.SpeechStream):
                     elif type_ == "flushed":
                         # the server returned every word the model delay held at the flush
                         flush_id = data.get("flush_id")
-                        if flush_id in manual_flushes:
+                        if (
+                            speculation is not None
+                            and flush_id is not None
+                            and flush_id == speculation.flush_id
+                        ):
+                            if buffered_text:
+                                speculation.acknowledged(
+                                    preview=_send_preflight, finalize=_finalize
+                                )
+                            else:
+                                speculation.invalidate()
+                        elif flush_id in manual_flushes:
                             manual_flushes.discard(flush_id)
                             if speaking:
                                 _finalize()
@@ -712,31 +1028,36 @@ class SpeechStream(stt.SpeechStream):
                     break
                 self._reconnect_event.clear()
             finally:
+                if speculation is not None:
+                    speculation.reset()
                 if ws is not None:
                     await ws.close()
 
     async def _connect_ws(self) -> aiohttp.ClientWebSocketResponse:
-        ws = await self._session.ws_connect(
-            self._model_endpoint, headers=ws_headers(self._api_key), autoping=False
-        )
-
-        # Build and send the setup payload as the first message
+        # Build the setup payload, the first message, before opening the socket: a
+        # serialization error then leaves no socket behind
         setup_msg: dict[str, Any] = {
             "type": "setup",
             "model_name": self._model_name,
             "input_format": "pcm",
         }
-        json_config: dict[str, Any] = {"language": self._opts.language.language}
-        if self._opts.temperature is not None:
-            json_config["temp"] = self._opts.temperature
-        if self._opts.keywords:
-            keywords: dict[str, Any] = {"words": self._opts.keywords}
-            if self._opts.keyword_boost is not None:
-                keywords["boost"] = self._opts.keyword_boost
-            json_config["keywords"] = keywords
-        setup_msg["json_config"] = json_config
+        setup_msg["json_config"] = {
+            "delay_in_frames": 6,
+            "language": self._opts.language.language,
+            **self._opts.json_config,
+        }
         if self._opts.log_level is not None:
             setup_msg["log_level"] = self._opts.log_level
 
-        await ws.send_str(json.dumps(setup_msg))
+        setup_payload = json.dumps(setup_msg)
+
+        ws = await self._session.ws_connect(
+            self._model_endpoint, headers=ws_headers(self._api_key), autoping=False
+        )
+        try:
+            await ws.send_str(setup_payload)
+        except BaseException:
+            # the caller only closes a socket it got back
+            await ws.close()
+            raise
         return ws

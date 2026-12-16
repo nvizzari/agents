@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -eu
+here="$(cd "$(dirname "$0")" && pwd)"
+lk="$(cd "$here/../.." && pwd)"
+export DEMO_APPS="${DEMO_APPS:-$lk/../../Demo-Apps}"
+export PYTHONPATH="$DEMO_APPS/voice-common${PYTHONPATH:+:$PYTHONPATH}"
+exec "$lk/.venv/bin/python" "$here/agent.py" "$@"
