@@ -9,6 +9,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
+from turn_profiles import PROFILES
 from voice_common.agent_config import load_agent_config
 from voice_common.tools.base import CallContext
 from voice_common.tools.catalogue import build_tools
@@ -39,7 +40,15 @@ ttl = float(os.getenv("WARM_SOCKET_TTL", "10"))
 delay = int(os.getenv("DELAY_IN_FRAMES", "6"))
 
 
+profile_name = os.getenv("REECALL_TURN_PROFILE")
+if profile_name and profile_name not in PROFILES:
+    raise SystemExit(f"Unknown REECALL_TURN_PROFILE. Choose from {', '.join(PROFILES)}.")
+profile = PROFILES[profile_name] if profile_name else None
 early_flush = os.getenv("EARLY_FLUSH") == "1"
+if profile and (early_flush or os.getenv("REECALL_VAD") or os.getenv("REECALL_VAD_CONFIG")):
+    raise SystemExit(
+        "Unset EARLY_FLUSH, REECALL_VAD and REECALL_VAD_CONFIG when using a turn profile."
+    )
 vad_mode = os.getenv("REECALL_VAD", "silero")
 if vad_mode not in ("silero", "silero-300", "energy"):
     raise SystemExit("REECALL_VAD must be silero, silero-300 or energy")
@@ -68,19 +77,31 @@ def create_call(
         if name != "web_search" or os.getenv("BRAVE_API_KEY")
     ]
     catalogue = build_tools({**config, "server_tools": names})
-    if vad_mode == "energy":
+    if profile:
+        detector = profile.make_vad()
+    elif vad_mode == "energy":
         detector = gradium.VAD(**vad_options)
     elif vad_mode == "silero-300":
         detector = silero.VAD.load(min_speech_duration=0.1, min_silence_duration=0.3)
     else:
         detector = silero.VAD.load()
     focus = gradium.UserFocus(**focus_options)
-    handling = TurnHandlingOptions(interruption={"mode": "adaptive"})
+    handling = (
+        profile.handling() if profile else TurnHandlingOptions(interruption={"mode": "adaptive"})
+    )
+    predicate = (
+        profile.backchannel_filter(language, lambda: session.agent_state == "speaking")
+        if profile
+        else None
+    )
     if early_flush:
         handling["turn_detection"] = "vad"
         handling["endpointing"] = {"mode": "fixed", "min_delay": 0.3}
     session = AgentSession(
-        stt=gradium.STT(extra_json_config={"language": language, "delay_in_frames": delay}),
+        stt=gradium.STT(
+            backchannel_filter=predicate,
+            extra_json_config={"language": language, "delay_in_frames": delay},
+        ),
         vad=detector,
         llm=inference.LLM(model),
         tts=gradium.TTS(
@@ -180,7 +201,9 @@ def create_call(
                     if b >= origin and a <= origin + item.metrics["e2e_latency"]
                 ],
                 "call": call_id,
-                "vad": vad_mode,
+                "vad": profile.vad if profile else vad_mode,
+                "turn_profile": profile_name,
+                "turn_settings": {**profile.settings(), "delay": delay} if profile else None,
                 "vad_config": vad_options,
                 "focus_config": focus_options,
                 "early_flush": early_flush,

@@ -23,6 +23,7 @@ import dataclasses
 import json
 import os
 import weakref
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal, TypeAlias, TypedDict, get_args
 
@@ -131,6 +132,7 @@ class STTOptions:
     # When to preview the words of the turn as a PREFLIGHT_TRANSCRIPT so the session can
     # start generating before the turn is finalized; None disables the preview.
     preflight_trigger: PreflightTrigger | None = "vad_trip"
+    backchannel_filter: Callable[[str], bool] | None = None
     # Lowest level of the server's log messages to receive; None asks for none.
     log_level: LogLevel | None = None
 
@@ -234,6 +236,7 @@ class STT(stt.STT):
         vad_flush: NotGivenOr[bool] = NOT_GIVEN,
         vad_start_threshold: float | None = None,
         preflight_trigger: PreflightTrigger | None = "vad_trip",
+        backchannel_filter: Callable[[str], bool] | None = None,
         temperature: float | None = None,
         language: NotGivenOr[str] = NOT_GIVEN,
         keywords: list[str] | None = None,
@@ -263,6 +266,14 @@ class STT(stt.STT):
                 the LLM request from the preview and only restarts it if the final
                 transcript differs: a turn where words were still held by the model delay at
                 the trip costs one cancelled request.
+            backchannel_filter: Optional callback that receives the words heard so far.
+                Return True to withhold a short acknowledgement while the agent speaks.
+                If more words change the decision, the next interim transcript includes
+                the withheld words. If the callback still returns True at the end of the
+                segment, the final transcript is empty. This acknowledges any pending flush.
+                Check whether the agent is speaking in the callback so that short answers
+                between turns still reach the agent. Set the session's interruption
+                min_words to 1 to prevent VAD alone from pausing playback.
             log_level: Opt in to the server's log messages, such as a warning about an
                 unknown or deprecated setup option: the lowest level to receive ("debug",
                 "info", "warning" or "error"). They are written to the
@@ -347,6 +358,7 @@ class STT(stt.STT):
             vad_confirm_steps=vad_confirm_steps,
             vad_start_threshold=vad_start_threshold,
             preflight_trigger=preflight_trigger,
+            backchannel_filter=backchannel_filter,
             language=resolved_language,
             json_config=json_config,
             log_level=log_level,
@@ -552,6 +564,18 @@ class SpeechStream(stt.SpeechStream):
         async def recv_task(ws: aiohttp.ClientWebSocketResponse) -> None:
             nonlocal words_received
             buffered_text: list[str] = []
+            withheld_start: float | None = None
+
+            def _withhold(text: str) -> bool:
+                predicate = self._opts.backchannel_filter
+                if not text or predicate is None:
+                    return False
+                try:
+                    return predicate(text)
+                except Exception:
+                    logger.warning("Gradium backchannel filter failed, keeping the transcript")
+                    return False
+
             speech_end = 0.0
             speaking = False
             # id of the flush whose `flushed` reply ends the current turn
@@ -577,7 +601,7 @@ class SpeechStream(stt.SpeechStream):
 
             def _finalize() -> None:
                 nonlocal speaking, pending_flush, flush_deadline, buffered_text, speech_end
-                nonlocal flush_replied, confirmed_steps, preflight_text
+                nonlocal flush_replied, confirmed_steps, preflight_text, withheld_start
                 if not speaking:
                     return
                 speaking = False
@@ -586,11 +610,15 @@ class SpeechStream(stt.SpeechStream):
                 flush_replied = False
                 confirmed_steps = 0
                 preflight_text = ""
+                text = " ".join(buffered_text)
+                if withheld_start is not None and _withhold(text):
+                    text = ""
+                withheld_start = None
                 event = stt.SpeechEvent(
                     type=stt.SpeechEventType.FINAL_TRANSCRIPT,
                     alternatives=[
                         stt.SpeechData(
-                            text=" ".join(buffered_text),
+                            text=text,
                             language=self._opts.language,
                             end_time=_end_time(),
                         )
@@ -631,7 +659,7 @@ class SpeechStream(stt.SpeechStream):
             def _send_preflight() -> None:
                 nonlocal preflight_text
                 text = " ".join(buffered_text)
-                if not text or text == preflight_text:
+                if not text or text == preflight_text or withheld_start is not None:
                     return
                 preflight_text = text
                 self._event_ch.send_nowait(
@@ -741,13 +769,28 @@ class SpeechStream(stt.SpeechStream):
                             start_event = stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH)
                             self._event_ch.send_nowait(start_event)
                         buffered_text.append(data["text"])
+                        text = data["text"]
+                        start = data["start_s"]
+                        # Never retract a word already delivered to the session. Once
+                        # a segment has passed the filter, stream its remaining words.
+                        if self._opts.backchannel_filter is not None and (
+                            len(buffered_text) == 1 or withheld_start is not None
+                        ):
+                            text = " ".join(buffered_text)
+                            if withheld_start is not None:
+                                start = withheld_start
+                            if _withhold(text):
+                                withheld_start = start
+                                self._mark_provider_progress()
+                                continue
+                            withheld_start = None
                         event = stt.SpeechEvent(
                             type=stt.SpeechEventType.INTERIM_TRANSCRIPT,
                             alternatives=[
                                 stt.SpeechData(
-                                    text=data["text"],
+                                    text=text,
                                     language=self._opts.language,
-                                    start_time=data["start_s"] + self.start_time_offset,
+                                    start_time=start + self.start_time_offset,
                                 )
                             ],
                         )

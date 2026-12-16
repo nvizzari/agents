@@ -49,6 +49,21 @@ including text buffering, so it can exceed provider TTFB. Tool calls use their a
 execution intervals. Multiple attempts may appear. Older results without spans only show
 the known boundaries. Each timeline represents one turn, never a sum of percentiles.
 
+### Comparing turn handling
+
+Try `REECALL_TURN_PROFILE=silero480` for the [recommended settings](EXPERIMENTS.md).
+This uses LiveKit Cloud v1, a 480 ms Silero silence window, adaptive interruptions
+and Gradium's opt-in acknowledgement filter.
+Leave `REECALL_VAD`, `REECALL_VAD_CONFIG` and `EARLY_FLUSH` unset for these runs.
+Each profile uses Gradium STT. The Cloud profiles require LiveKit Inference access.
+
+```bash
+for profile in cloud silero480 adaptive bounded both; do
+  REECALL_TURN_PROFILE="$profile" RESULTS="$profile.jsonl" ./run replay "$wav"
+  ./run summary "$profile.jsonl"
+done
+```
+
 ### Comparing local voice detectors
 
 `REECALL_VAD=silero` preserves the default. `silero-300` uses Silero with 100 ms
@@ -56,7 +71,10 @@ speech and 300 ms silence. `energy` uses `gradium.VAD()` with the same timings a
 a strict RMS threshold of 300 on 20 ms mono int16 windows. Loud background sounds
 can keep it open and quiet speech can be missed.
 
-By default LiveKit Cloud decides when to commit a turn. Set `EARLY_FLUSH=1` to
+The automatic detector uses LiveKit Cloud `v1` in hosted and dev sessions and local
+`v1-mini` for standalone replay. To pin the detector and compare turn settings,
+see the [latency and interruption experiments](EXPERIMENTS.md).
+Set `EARLY_FLUSH=1` to
 use VAD turn detection with a fixed 300 ms minimum endpointing delay instead.
 This allows earlier STT flushing but can split mid-sentence pauses. It does
 not reproduce reecall's post-flush semantic classifier.

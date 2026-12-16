@@ -1463,3 +1463,73 @@ async def test_manual_flush_without_speech_answers_with_an_empty_final():
         assert events[0].alternatives[0].text == ""
     finally:
         await stream.aclose()
+
+
+async def test_backchannel_acknowledges_manual_flush_and_resets():
+    async with _open_stream(backchannel_filter=lambda text: text == "yeah") as (
+        ws,
+        stream,
+        collector,
+    ):
+        ws.incoming.put_nowait(_text("yeah"))
+        stream.flush()
+        await collector.drain(ws)
+        ws.incoming.put_nowait(FLUSHED)
+        events = await collector.wait_for(3)
+        assert [event.type for event in events] == [
+            SpeechEventType.START_OF_SPEECH,
+            SpeechEventType.FINAL_TRANSCRIPT,
+            SpeechEventType.END_OF_SPEECH,
+        ]
+        assert _final_texts(events) == [""]
+        ws.incoming.put_nowait(_text("stop"))
+        ws.incoming.put_nowait(_step(0.99))
+        await collector.drain(ws)
+        ws.incoming.put_nowait({"type": "flushed", "flush_id": 2})
+        assert _final_texts(await collector.wait_for(8)) == ["", "stop"]
+
+
+async def test_backchannel_prefix_is_restored_when_the_caller_continues():
+    async with _open_stream(backchannel_filter=lambda text: text == "yeah") as (ws, _, collector):
+        ws.incoming.put_nowait(_text("yeah", 0.1))
+        ws.incoming.put_nowait(_step(0.99))
+        await collector.drain(ws)
+        assert _preflights(collector.events) == []
+        ws.incoming.put_nowait(_text("but", 0.4))
+        ws.incoming.put_nowait(_text("wait", 0.7))
+        ws.incoming.put_nowait(FLUSHED)
+        events = await collector.wait_for(5)
+        interim = [
+            ev.alternatives[0] for ev in events if ev.type == SpeechEventType.INTERIM_TRANSCRIPT
+        ]
+        assert [item.text for item in interim] == ["yeah but", "wait"]
+        assert interim[0].start_time == pytest.approx(0.1)
+        assert _final_texts(events) == ["yeah but wait"]
+
+
+async def test_acknowledgement_is_an_answer_if_playback_has_ended():
+    playing = True
+    async with _open_stream(backchannel_filter=lambda text: playing and text == "yeah") as (
+        ws,
+        _,
+        collector,
+    ):
+        ws.incoming.put_nowait(_text("yeah"))
+        ws.incoming.put_nowait(_step(0.99))
+        await collector.drain(ws)
+        assert len(collector.events) == 1
+        playing = False
+        ws.incoming.put_nowait(FLUSHED)
+        assert _final_texts(await collector.wait_for(3)) == ["yeah"]
+
+
+async def test_backchannel_filter_exception_keeps_speech():
+    def broken_filter(text: str) -> bool:
+        raise RuntimeError("unavailable")
+
+    async with _open_stream(backchannel_filter=broken_filter) as (ws, _, collector):
+        ws.incoming.put_nowait(_text("stop"))
+        ws.incoming.put_nowait(_step(0.99))
+        await collector.drain(ws)
+        ws.incoming.put_nowait(FLUSHED)
+        assert _final_texts(await collector.wait_for(5)) == ["stop"]

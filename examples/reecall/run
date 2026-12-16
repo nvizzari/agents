@@ -5,6 +5,8 @@ lk="$(cd "$here/../.." && pwd)"
 export DEMO_APPS="${DEMO_APPS:-$lk/../../Demo-Apps}"
 export PYTHONPATH="$lk:$DEMO_APPS/voice-common${PYTHONPATH:+:$PYTHONPATH}"
 case "${1:-}" in
+  bench_hf|bench_david|bench_local|bench_overlap|bench_turns)
+    command="$1"; shift; exec "$lk/.venv/bin/python" "$here/$command.py" "$@" ;;
   replay) shift; exec "$lk/.venv/bin/python" "$here/replay.py" "$@" ;;
   timeline) shift; exec "$lk/.venv/bin/python" "$here/timeline.py" "$@" ;;
   summary) shift; exec "$lk/.venv/bin/python" "$here/summary.py" "$@" ;;

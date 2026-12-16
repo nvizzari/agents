@@ -18,6 +18,7 @@ if (
                 json.dumps(r.get("vad_config", {}), sort_keys=True),
                 json.dumps(r.get("focus_config", {}), sort_keys=True),
                 r.get("early_flush", False),
+                json.dumps(r.get("turn_settings"), sort_keys=True),
                 r.get("vad", "silero"),
                 r["model"],
                 r["language"],
